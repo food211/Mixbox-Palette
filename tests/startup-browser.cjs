@@ -10,6 +10,7 @@ const { chromium } = require('playwright');
 const root = process.env.PALETTE_STARTUP_ROOT || path.resolve(__dirname, '..');
 const codeRoot = process.env.PALETTE_CODE_ROOT || root;
 const read = file => fs.readFileSync(path.join(['app.html','index.html','sw.js'].includes(file) ? root : codeRoot, file));
+const SNAPSHOT_SIZE = fs.readFileSync(path.join(root, 'sw.js'), 'utf8').match(/const CACHE_URLS = \[([\s\S]*?)\];/)[1].match(/'[^']+'/g).length;
 const mime = {'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.png':'image/png','.json':'application/json'};
 let origin, version = 1, canonical = false, failedSnapshot = false;
 const requests = [];
@@ -57,7 +58,7 @@ const server = http.createServer(async (req, res) => {
         const ready=p=>p.waitForFunction(()=>window.coreReady&&document.body.classList.contains('app-ready'));
         await page.goto(origin+'/index.html?host=1.2.0');await ready(page);
         assert(page.url().endsWith('app.html?host=1.2.0'));
-        assert.equal(requests.filter(p=>p.includes('?sw=')).length,40);
+        assert.equal(requests.filter(p=>p.includes('?sw=')).length,SNAPSHOT_SIZE);
         assert(!requests.some(p=>/\/js\/(params|app|mixbox)\.js$/.test(p)),'no throwaway entry preloads or uncontrolled script requests');
         assert.equal(await page.evaluate(()=>!!navigator.serviceWorker.controller),true);
         const firstApp=page.url();

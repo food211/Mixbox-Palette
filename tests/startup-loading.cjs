@@ -7,6 +7,7 @@ const vm = require('node:vm');
 const root = process.env.PALETTE_STARTUP_ROOT || path.resolve(__dirname, '..');
 const source = file => fs.readFileSync(path.join(root, file), 'utf8');
 const inline = file => [...source(file).matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].at(-1)[1];
+const SNAPSHOT_SIZE = fs.readFileSync(path.join(root, 'sw.js'), 'utf8').match(/const CACHE_URLS = \[([\s\S]*?)\];/)[1].match(/'[^']+'/g).length;
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 function deferred() { let resolve, reject; const promise = new Promise((a,b)=>{resolve=a;reject=b;}); return {promise,resolve,reject}; }
 function element() {
@@ -111,9 +112,9 @@ function worker(redirect) {
 }
 test('SW accepts only expected same-origin app canonicalization and serves alias immutably',async()=>{
   const r=worker('https://palette.test/project/app?sw=test');await vm.runInContext('precacheSnapshot()',r.c);
-  assert.equal(r.stored.size,40);assert.equal(r.stored.get('https://palette.test/project/app.html').redirected,false);
+  assert.equal(r.stored.size,SNAPSHOT_SIZE);assert.equal(r.stored.get('https://palette.test/project/app.html').redirected,false);
   let response; r.events.get('fetch')({request:{method:'GET',url:'https://palette.test/project/app?host=1.2.0'},respondWith:p=>{response=p;}});
-  assert.equal(await (await response).text(),'snapshot');assert.equal(r.fetched.length,40);
+  assert.equal(await (await response).text(),'snapshot');assert.equal(r.fetched.length,SNAPSHOT_SIZE);
 });
 for(const redirect of ['https://other.test/project/app','https://palette.test/login'])test(`SW rejects unexpected redirect ${redirect}`,async()=>{
   const r=worker(redirect);await assert.rejects(vm.runInContext('precacheSnapshot()',r.c));assert(r.deleted);assert.equal(r.stored.size,0);
