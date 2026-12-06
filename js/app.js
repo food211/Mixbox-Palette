@@ -2450,7 +2450,7 @@ function addStrokePoint(x, y, extra = {}) {
 function endStroke() {
     if (currentStroke && currentStroke.points.length > 0) {
         if (painter) painter.startHeatmapFadeOut();
-        if (painter && currentBrush.type === 'watercolor') {
+        if (painter && currentBrush.type === 'watercolor' && currentStroke.type !== 'smudge') {
             painter._wetIsDrawing = false;
             painter._applyDepositColor(); // 内部 RAF 渐进，末帧自动 flush + clearDepositHeatmap
         }

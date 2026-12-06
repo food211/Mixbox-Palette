@@ -1283,6 +1283,7 @@ function _stopWetPaperRaf() {
  * 两张图都是水彩独立资源，与 smudgeHeatmap 分离，互不影响。
  */
 function clearWetHeatmap() {
+    this._wash = null;
     const gl = this.gl;
     gl.clearColor(0, 0, 0, 1);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffers.wetHeatmap);
@@ -1294,6 +1295,27 @@ function clearWetHeatmap() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffers.wetMaskHeatTemp);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+/**
+ * 水彩笔在本笔已打湿的地方少上颜料，让一遍颜色均匀。但在这个打折的比例下，深色盖浅色
+ * 每个点推进不到百分之一，来回刷深色会"刷不动"，而抬笔（湿图变干）再画却正常。
+ * 一笔里调头往回刷就是在纸上新的一遍：在调头处把湿图减掉一截，让它像新的一笔那样上色。
+ * 一直往同一方向画不受影响；手抖造成的一两像素回退不算调头。
+ */
+function _noteWashTurn(x, y, size) {
+    const wash = this._wash;
+    if (!wash) { this._wash = { x, y, hx: 0, hy: 0, run: 0, back: 0 }; return; }
+    const dx = x - wash.x, dy = y - wash.y, moved = Math.hypot(dx, dy);
+    if (!moved) return;
+    wash.x = x; wash.y = y;
+    if (!wash.hx && !wash.hy) { wash.hx = dx / moved; wash.hy = dy / moved; wash.run = moved; return; }
+    if ((dx * wash.hx + dy * wash.hy) / moved > -0.5) { wash.run += moved; wash.back = 0; return; }
+    // 真的调头会走出一段并继续走下去
+    wash.back += moved;
+    if (wash.run < size * 0.5 || wash.back < size * 0.2) return;
+    this._decayWetHeatmap((this._wetHeatCap ?? WET_HEAT_CAP_STEP) * 0.8);
+    Object.assign(wash, { hx: dx / moved, hy: dy / moved, run: wash.back, back: 0 });
 }
 
 // ─── 调试可视化 ───────────────────────────────────────────────────────────────
@@ -1530,6 +1552,7 @@ function _decayWetMaskHeatmap(decay = 0.04) {
 // ─── 挂载 ─────────────────────────────────────────────────────────────────────
 
 Object.assign(BaseWebGLPainter.prototype, {
+    _noteWashTurn,
     _initWetPaperProgram,
     _stepWetPaper,
     _initWetSpreadProgram,

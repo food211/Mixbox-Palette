@@ -452,7 +452,7 @@ class BaseWebGLPainter {
               useFalloff = true,
               smearDir = { x: 0, y: 0 }, smearLen = 0,
               disableSmear = false, smudgeAlpha = 1.0, u_isSmudge = false, smudgeSampleRadius = 0, smudgeAngle = 0,
-              brushRotation = 0, smudgeMix = 0, isWatercolor = false) {
+              brushRotation = 0, smudgeMix = 0, isWatercolor = false, isDripParticle = false) {
         const gl = this.gl;
         const cw = this.canvas.width;
         const ch = this.canvas.height;
@@ -477,6 +477,8 @@ class BaseWebGLPainter {
             // 对齐 km-paint：cap 固定为 _wetHeatCapBase（来自湿度滑条），不再做方向调制。
             // 原方向 bump 逻辑会让转向时 cap 一路冲到 1.0，导致 wetHeatmap 比 km-paint 积累快 ~4×，
             // 表现为湿度持续偏高、扩散柔边覆盖噪点。
+            // 笔触自己的点（不含涂抹 pass 与水滴）才算"同一遍"的走向
+            if (!u_isSmudge && !isDripParticle) this._noteWashTurn(x, y, size);
             if (this._wetHeatCap === undefined) {
                 this._wetHeatCap = this._wetHeatCapBase ?? WET_HEAT_CAP_STEP;
             }
