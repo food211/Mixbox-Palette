@@ -16,6 +16,20 @@
  */
 let _painterInstanceSeq = 0;
 
+/** 直通 RGBA 颜料按覆盖度铺到白纸上，变成不透明像素（就地，返回同一数组） */
+function composeOnPaper(pixels) {
+    for (let i = 0; i < pixels.length; i += 4) {
+        const a = pixels[i + 3];
+        if (a === 255) continue;
+        const k = a / 255;
+        pixels[i] = Math.round(255 - (255 - pixels[i]) * k);
+        pixels[i + 1] = Math.round(255 - (255 - pixels[i + 1]) * k);
+        pixels[i + 2] = Math.round(255 - (255 - pixels[i + 2]) * k);
+        pixels[i + 3] = 255;
+    }
+    return pixels;
+}
+
 class BaseWebGLPainter {
     constructor(canvas) {
         this._instanceId = ++_painterInstanceSeq;
@@ -64,6 +78,13 @@ class BaseWebGLPainter {
 
         // drawBrush 每帧复用的顶点位置缓冲，避免频繁分配引发 GC
         this._quadPos = new Float32Array(8);
+
+        // 纸面是否只在显示时铺上：false = 画布纹理本身就是不透明画面（Mixbox）；
+        // true = 画布纹理存直通 RGBA 颜料与覆盖度，透明处即纸面（KM，子类设置）。
+        // 显示、取色、导出都经 _toDisplayPixels / 显示 pass 把纸面铺到下面。
+        this.paperUnder = false;
+        // 显示刷新合并到每帧一次（见 flush）
+        this._flushFrame = 0;
 
         // 湿度相关 uniform 缓存：仅在 setWetness 时重算
         this._wetCache = null;
@@ -364,10 +385,13 @@ class BaseWebGLPainter {
             precision mediump float;
             uniform sampler2D u_src;
             uniform vec2 u_resolution;
+            uniform bool u_paperUnder;
             out vec4 outColor;
             void main() {
                 vec2 uv = gl_FragCoord.xy / u_resolution;
-                outColor = texture(u_src, uv);
+                vec4 c = texture(u_src, uv);
+                // 显示 pass：直通颜料按覆盖度铺在白纸上；拷贝 pass 原样搬运
+                outColor = u_paperUnder ? vec4(mix(vec3(1.0), c.rgb, c.a), 1.0) : c;
             }
         `);
         this._blitProgram = this.createProgram(vs, fs);
@@ -375,6 +399,7 @@ class BaseWebGLPainter {
             a_clipPos:    gl.getAttribLocation(this._blitProgram, 'a_clipPos'),
             u_src:        gl.getUniformLocation(this._blitProgram, 'u_src'),
             u_resolution: gl.getUniformLocation(this._blitProgram, 'u_resolution'),
+            u_paperUnder: gl.getUniformLocation(this._blitProgram, 'u_paperUnder'),
         };
 
         this._blitBuffer = gl.createBuffer();
@@ -585,9 +610,24 @@ class BaseWebGLPainter {
     }
 
     /**
-     * 把离屏 canvas 纹理 blit 到 default framebuffer（屏幕）
+     * 请求把画布显示到屏幕。绘制时每个指针事件、每次湿纸 tick 都会调 flush，
+     * 一帧里常有好几次而只有最后一次被看见，所以合并到下一个动画帧只画一次。
+     * 需要屏幕立即一致的调用方用 flushNow。
      */
     flush() {
+        if (this._flushFrame || this._disposed) return;
+        this._flushFrame = requestAnimationFrame(() => {
+            this._flushFrame = 0;
+            if (!this._disposed && this.gl && !this.gl.isContextLost()) this.flushNow();
+        });
+    }
+
+    /**
+     * 立即把离屏 canvas 纹理 blit 到 default framebuffer（屏幕）
+     */
+    flushNow() {
+        if (this._flushFrame) cancelAnimationFrame(this._flushFrame);
+        this._flushFrame = 0;
         const gl = this.gl;
         const cw = this.canvas.width;
         const ch = this.canvas.height;
@@ -604,6 +644,7 @@ class BaseWebGLPainter {
         gl.bindTexture(gl.TEXTURE_2D, this.textures.canvas);
         gl.uniform1i(this._blitLocations.u_src, 0);
         gl.uniform2f(this._blitLocations.u_resolution, cw, ch);
+        gl.uniform1i(this._blitLocations.u_paperUnder, this.paperUnder ? 1 : 0);
 
         this._disableAllVertexAttribs();
 
@@ -668,6 +709,7 @@ class BaseWebGLPainter {
         this.flush();
     }
 
+    /** 取色：返回画面上看到的颜色（纸面已铺在下面） */
     readPixelByte(x, y) {
         const gl = this.gl;
         const glY = this.canvas.height - 1 - y;
@@ -675,9 +717,24 @@ class BaseWebGLPainter {
         const pixels = new Uint8Array(4);
         gl.readPixels(x, glY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        this._toDisplayPixels(pixels);
         return { r: pixels[0], g: pixels[1], b: pixels[2] };
     }
 
+    /**
+     * 原样像素 → 画面上看到的像素（就地）。paperUnder 时按覆盖度铺白纸并变成不透明；
+     * 否则画布本身就是画面，不变。
+     */
+    _toDisplayPixels(pixels) {
+        return this.paperUnder ? composeOnPaper(pixels) : pixels;
+    }
+
+    /** 读取画面上看到的区域像素（屏幕行序，不透明）：导出、送 PS、换引擎用 */
+    readDisplayRegion(x, y, w, h) {
+        return this._toDisplayPixels(this.readPixelRegion(x, y, w, h));
+    }
+
+    /** 读取画布原样像素（屏幕行序）；paperUnder 时是直通 RGBA 颜料，写回用 writeFromPixels */
     readPixelRegion(x, y, w, h) {
         const gl = this.gl;
         const cw = this.canvas.width;
@@ -712,12 +769,14 @@ class BaseWebGLPainter {
             gl.activeTexture(gl.TEXTURE0 + i);
             gl.bindTexture(gl.TEXTURE_2D, null);
         }
+        // paperUnder：空白画布 = 没有颜料（透明），纸色由显示 pass 提供
+        const fill = this.paperUnder ? [0, 0, 0, 0] : [color.r, color.g, color.b, 1.0];
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffers.canvas);
-        gl.clearColor(color.r, color.g, color.b, 1.0);
+        gl.clearColor(...fill);
         gl.clear(gl.COLOR_BUFFER_BIT);
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffers.temp);
-        gl.clearColor(color.r, color.g, color.b, 1.0);
+        gl.clearColor(...fill);
         gl.clear(gl.COLOR_BUFFER_BIT);
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -903,6 +962,7 @@ class BaseWebGLPainter {
         gl.bindTexture(gl.TEXTURE_2D, slot.tex);
         gl.uniform1i(this._blitLocations.u_src, 0);
         gl.uniform2f(this._blitLocations.u_resolution, cw, ch);
+        gl.uniform1i(this._blitLocations.u_paperUnder, 0);
 
         this._disableAllVertexAttribs();
         gl.bindBuffer(gl.ARRAY_BUFFER, this._blitBuffer);
@@ -1138,7 +1198,7 @@ class BaseWebGLPainter {
         const buf = frame.cpuPixels.buffer.slice(0); // 拷贝一份给 worker transfer
         try {
             const blob = await this._workerRequest(
-                { type: 'compress', pixels: buf, w, h },
+                { type: 'compress', pixels: buf, w, h, straight: this.paperUnder },
                 [buf]
             );
             // 帧可能已经被丢弃
@@ -1182,7 +1242,7 @@ class BaseWebGLPainter {
         frame._compressing = true;
         const buf = raw.buffer; // 直接 transfer，主线程不再持有
         this._workerRequest(
-            { type: 'compress', pixels: buf, w: cw, h: ch, flipY: true },
+            { type: 'compress', pixels: buf, w: cw, h: ch, flipY: true, straight: this.paperUnder },
             [buf]
         ).then((blob) => {
             if (!this._history.includes(frame)) return;
@@ -1216,6 +1276,7 @@ class BaseWebGLPainter {
             blob: frame.cpuBlob,
             w: frame.cpuBlobW,
             h: frame.cpuBlobH,
+            straight: this.paperUnder,
         });
         this._decompressCachePut(frame.id, pixels);
         return pixels;
@@ -1486,6 +1547,8 @@ class BaseWebGLPainter {
     dispose() {
         if (this._disposed) return;
         this._disposed = true;
+        if (this._flushFrame) cancelAnimationFrame(this._flushFrame);
+        this._flushFrame = 0;
 
         const gl = this.gl;
         if (!gl) return;
@@ -1649,8 +1712,8 @@ class BaseWebGLPainter {
         const cw = this.canvas.width;
         const ch = this.canvas.height;
 
-        // 从离屏 framebuffer 读回并转成屏幕行序，不碰 default framebuffer。
-        const flipped = this._readPixelsForStorage(this.framebuffers.canvas, cw, ch);
+        // 从离屏 framebuffer 读回并转成屏幕行序，不碰 default framebuffer；导出的是看到的画面。
+        const flipped = this._toDisplayPixels(this._readPixelsForStorage(this.framebuffers.canvas, cw, ch));
 
         // 用离屏 2D canvas 生成 dataURL，不触碰 WebGL canvas
         const offscreen = document.createElement('canvas');
@@ -1661,6 +1724,82 @@ class BaseWebGLPainter {
     }
 
     /**
+     * 当前画布要保存的内容：{ kind: 'snapshot', data: WebP dataURL } 或
+     * { kind: 'project', data: 项目对象 }（paperUnder：直通颜料要无损保存，见 canvas-project.js）。
+     * 编码在 history worker 里做，不占主线程。
+     */
+    async exportCanvasState() {
+        if (!this.paperUnder) return { kind: 'snapshot', data: await this.toDataURLAsync('image/webp', 1.0) };
+        const { width, height } = this.canvas;
+        const pixels = this.readPixelRegion(0, 0, width, height);
+        const png = CanvasProject.blankPixels(pixels) ? null : await this._encodeStraightPNG(pixels, width, height);
+        return { kind: 'project', data: CanvasProject.single(width, height, png) };
+    }
+
+    /** 同步版（页面关闭时不能等 worker） */
+    exportCanvasStateSync() {
+        if (!this.paperUnder) return { kind: 'snapshot', data: this.toDataURL('image/webp', 1.0) };
+        const { width, height } = this.canvas;
+        const pixels = this.readPixelRegion(0, 0, width, height);
+        const png = CanvasProject.blankPixels(pixels) ? null : CanvasProject.encodeLayerSync(pixels, width, height);
+        return { kind: 'project', data: CanvasProject.single(width, height, png) };
+    }
+
+    /** 直通 RGBA → 项目用的打包 PNG（worker 编码；worker 坏了在主线程编，并大声警告：结果一样只是慢） */
+    async _encodeStraightPNG(pixels, width, height) {
+        let blob;
+        try {
+            const buf = pixels.buffer.slice(pixels.byteOffset, pixels.byteOffset + pixels.byteLength);
+            blob = await this._workerRequest(
+                { type: 'compress', pixels: buf, w: width, h: height, straight: true, format: 'image/png' }, [buf]);
+        } catch (error) {
+            console.warn('BaseWebGLPainter: 画布编码 worker 失败，改在主线程编码', error);
+            return CanvasProject.encodeLayerSync(pixels, width, height);
+        }
+        return await new Promise((resolve, reject) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(fr.result);
+            fr.onerror = () => reject(fr.error);
+            fr.readAsDataURL(blob);
+        });
+    }
+
+    /**
+     * 把保存的画布写进本画布（exportCanvasState 的反向）。格式不对或解不开直接抛错。
+     * 快照是不透明画面；项目在不透明画布（Mixbox）上铺到纸面上显示。
+     * 多图层项目只有支持图层的画布才能打开（KM 覆盖本方法）。
+     * canApply：解码完、写入前调用，返回 false 就不写（恢复期间画布已变化）。
+     * @returns {Promise<boolean>} 是否已写入
+     */
+    async importCanvasState(saved, canApply = () => true) {
+        const { width, height } = this.canvas;
+        let pixels;
+        if (saved.kind === 'snapshot') {
+            pixels = await CanvasProject.readImage(saved.data, width, height);
+        } else if (saved.kind === 'project') {
+            const { layers } = await CanvasProject.decode(saved.data, width, height);
+            if (layers.length !== 1) {
+                const error = new Error('This painting has several layers; the KM engine is needed to open it');
+                error.code = 'layered-project';
+                throw error;
+            }
+            const [layer] = layers;
+            pixels = layer.pixels ? new Uint8ClampedArray(layer.pixels) : new Uint8ClampedArray(width * height * 4);
+            if (!layer.visible || layer.opacity < 1) {
+                const k = layer.visible ? layer.opacity : 0;
+                for (let i = 3; i < pixels.length; i += 4) pixels[i] = Math.round(pixels[i] * k);
+            }
+            // 不透明画布：先把颜料铺到纸上
+            if (!this.paperUnder) composeOnPaper(pixels);
+        } else {
+            throw new Error('Unknown canvas state: ' + saved.kind);
+        }
+        if (!canApply()) return false;
+        this.writeFromPixels(pixels, width, height);
+        return true;
+    }
+
+    /**
      * Async export: WebP at quality 1 reuses the history worker for encoding preparation.
      * Other formats and worker failures use the original main-thread canvas fallback.
      */
@@ -1668,7 +1807,7 @@ class BaseWebGLPainter {
         const cw = this.canvas.width;
         const ch = this.canvas.height;
 
-        const flipped = this._readPixelsForStorage(this.framebuffers.canvas, cw, ch);
+        const flipped = this._toDisplayPixels(this._readPixelsForStorage(this.framebuffers.canvas, cw, ch));
 
         // convertToBlob can perform synchronous preparation before returning its Promise.
         let blob;

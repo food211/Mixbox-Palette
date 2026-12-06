@@ -143,3 +143,6 @@ engineTitleKM,KM Palette,KM 调色板,KM パレット
 engineTitleMixbox,Mixbox Palette,Mixbox 调色板,Mixbox パレット
 pressureLabel,Pressure,笔压,筆圧
 pressureToggleTitle,Toggle pen pressure,切换笔压,筆圧のオン／オフ
+canvasRestoreFailed,"Could not restore the saved painting; the canvas starts blank.",无法恢复上次保存的画面，画布从空白开始。,保存した絵を復元できませんでした。キャンバスは白紙から始まります。
+layeredProjectNeedsKM,"This painting has several layers. Switch to the KM engine to open it.",这幅画有多个图层，请切换到 KM 引擎打开。,この絵には複数のレイヤーがあります。KM エンジンに切り替えて開いてください。
+layerDefaultName,Layer {n},图层 {n},レイヤー {n}

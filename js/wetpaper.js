@@ -569,7 +569,7 @@ function _initWetColorProgram() {
             float anyEffect = max(depositAmt, diluteAmt);
             if (anyEffect < 0.001) discard;
 
-            outColor = vec4(outRGB, 1.0);
+            if (canvas.a <= 0.0) discard; outColor = vec4(outRGB, canvas.a);
         }
     `);
 
@@ -862,9 +862,9 @@ function _initWetBleedProgram() {
             //   gradXxx ── 原版"单向梯度吸"（边缘斜坡 dh 大 → 朝中心吸色 → 轮廓扩散质感）
             //   flatXxx ── 新增"双向平滑"（实心区不分方向加权平均 → 笔内圆点互相融合，
             //              缝隙靠时间逐帧渗透填补；同时把笔头扫过的旧像素卷进来）
-            vec3 gradColor = vec3(0.0);
+            vec4 gradColor = vec4(0.0);
             float gradWeight = 0.0;
-            vec3 flatColor = vec3(0.0);
+            vec4 flatColor = vec4(0.0);
             float flatWeight = 0.0;
             float neighborDepositSum = 0.0;
 
@@ -878,7 +878,7 @@ function _initWetBleedProgram() {
                 vec2 sampleUV = v_uv + (dirs[i] * effectiveRadius + perDirJitter) * px;
 
                 float nDeposit = texture(u_deposit, sampleUV).r;
-                vec3 nColor = texture(u_canvas, sampleUV).rgb;
+                vec4 nColor = texture(u_canvas, sampleUV); nColor.rgb *= nColor.a;
 
                 // 路 1：原版梯度吸——只往 deposit 高方向吸，权重 = dh
                 float dh = nDeposit - myDeposit;
@@ -894,14 +894,14 @@ function _initWetBleedProgram() {
                 neighborDepositSum += nDeposit;
             }
 
-            vec3 outRGB = myColor.rgb;
+            vec4 outPigment = vec4(myColor.rgb * myColor.a, myColor.a);
 
             // ── 路 1：原版梯度吸（轮廓扩散） ──
             float resist = 1.0 - smoothstep(0.3, 0.8, myDeposit);
             if (gradWeight > 0.001) {
-                vec3 gradAvg = gradColor / gradWeight;
+                vec4 gradAvg = gradColor / gradWeight;
                 float gradAmt = u_strength * gradWeight * absorbJitter * wetGate * resist;
-                outRGB = mix(outRGB, gradAvg, clamp(gradAmt, 0.0, 1.0));
+                outPigment = mix(outPigment, gradAvg, clamp(gradAmt, 0.0, 1.0));
             }
 
             // ── 路 2：双向平滑（笔内圆点融合 + 笔内白缝填补） ──
@@ -920,8 +920,8 @@ function _initWetBleedProgram() {
             float interiorGate = interiorRaw * wetnessFlow;
             float flatAmt = u_strength * 1.5 * absorbJitter * wetGate * interiorGate;
             if (flatWeight > 0.001 && flatAmt > 0.001) {
-                vec3 flatAvg = flatColor / flatWeight;
-                outRGB = mix(outRGB, flatAvg, clamp(flatAmt, 0.0, 1.0));
+                vec4 flatAvg = flatColor / flatWeight;
+                outPigment = mix(outPigment, flatAvg, clamp(flatAmt, 0.0, 1.0));
             }
 
             // 两路都没起作用 = 退回原色
@@ -930,7 +930,7 @@ function _initWetBleedProgram() {
                 return;
             }
 
-            outColor = vec4(outRGB, myColor.a);
+            outColor = vec4(outPigment.rgb / max(outPigment.a, 0.0001), outPigment.a);
         }
     `);
 
@@ -1096,9 +1096,9 @@ function _initDripBleedProgram() {
             dirs[7] = vec2(-0.707, -0.707);
 
             // 双路：grad（边缘梯度吸——轮廓扩散） + flat（实心区双向平滑——内部融合）
-            vec3 gradColor = vec3(0.0);
+            vec4 gradColor = vec4(0.0);
             float gradWeight = 0.0;
-            vec3 flatColor = vec3(0.0);
+            vec4 flatColor = vec4(0.0);
             float flatWeight = 0.0;
             float neighborMaskSum = 0.0;
 
@@ -1112,7 +1112,7 @@ function _initDripBleedProgram() {
                 vec2 sampleUV = v_uv + (dirs[i] * effectiveRadius + perDirJitter) * px;
 
                 float n = texture(u_dripMask, sampleUV).g;
-                vec3 nColor = texture(u_canvas, sampleUV).rgb;
+                vec4 nColor = texture(u_canvas, sampleUV); nColor.rgb *= nColor.a;
 
                 // 路 1：梯度吸（轮廓扩散，只往湿区中心方向吸）
                 float dh = n - my;
@@ -1128,17 +1128,17 @@ function _initDripBleedProgram() {
                 neighborMaskSum += n;
             }
 
-            vec3 outRGB = myColor.rgb;
+            vec4 outPigment = vec4(myColor.rgb * myColor.a, myColor.a);
 
             // 路 1：梯度吸 —— 高 my 处自带 resist 抑制，避免实心中心被反复抹白
             float resist = 1.0 - smoothstep(0.3, 0.8, my);
             if (gradWeight > 0.001) {
-                vec3 gradAvg = gradColor / gradWeight;
+                vec4 gradAvg = gradColor / gradWeight;
                 // gateScale 上限再降到 0.03 —— 水滴 G 通道整体热度远低于主笔触 R，
                 // 让 my≈0.005~0.03 的小热区也能拿到满 gateScale，噪声扰动充分显现
                 float gateScale = smoothstep(u_gateMin, 0.03, my);
                 float gradAmt = u_strength * gradWeight * absorbJitter * gateScale * resist;
-                outRGB = mix(outRGB, gradAvg, clamp(gradAmt, 0.0, 1.0));
+                outPigment = mix(outPigment, gradAvg, clamp(gradAmt, 0.0, 1.0));
             }
 
             // 路 2：双向平滑 —— 实心区融合
@@ -1149,11 +1149,11 @@ function _initDripBleedProgram() {
             float interiorGate = max(neighborGate, selfGate);
             float flatAmt = u_strength * 1.5 * absorbJitter * interiorGate;
             if (flatWeight > 0.001 && flatAmt > 0.001) {
-                vec3 flatAvg = flatColor / flatWeight;
-                outRGB = mix(outRGB, flatAvg, clamp(flatAmt, 0.0, 1.0));
+                vec4 flatAvg = flatColor / flatWeight;
+                outPigment = mix(outPigment, flatAvg, clamp(flatAmt, 0.0, 1.0));
             }
 
-            outColor = vec4(outRGB, myColor.a);
+            outColor = vec4(outPigment.rgb / max(outPigment.a, 0.0001), outPigment.a);
         }
     `);
 

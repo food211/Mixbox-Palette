@@ -41,6 +41,7 @@ const CACHE_URLS = [
   './js/km-painter.js',
   './js/brush-manager.js',
   './js/palette-storage.js',
+  './js/canvas-project.js',
   './js/updater.js',
   './js/announcer.js',
   './js/history-worker.js',
