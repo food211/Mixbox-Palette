@@ -1767,7 +1767,7 @@ class BaseWebGLPainter {
     /**
      * 把保存的画布写进本画布（exportCanvasState 的反向）。格式不对或解不开直接抛错。
      * 快照是不透明画面；项目在不透明画布（Mixbox）上铺到纸面上显示。
-     * 多图层项目只有支持图层的画布才能打开（KM 覆盖本方法）。
+     * 只接受单层项目（本应用只有一张画布；多层的 .cfs 来自肥鱼画室）。
      * canApply：解码完、写入前调用，返回 false 就不写（恢复期间画布已变化）。
      * @returns {Promise<boolean>} 是否已写入
      */
@@ -1778,11 +1778,7 @@ class BaseWebGLPainter {
             pixels = await CanvasProject.readImage(saved.data, width, height);
         } else if (saved.kind === 'project') {
             const { layers } = await CanvasProject.decode(saved.data, width, height);
-            if (layers.length !== 1) {
-                const error = new Error('This painting has several layers; the KM engine is needed to open it');
-                error.code = 'layered-project';
-                throw error;
-            }
+            if (layers.length !== 1) throw new Error('Layered projects are not supported: ' + layers.length + ' layers');
             const [layer] = layers;
             pixels = layer.pixels ? new Uint8ClampedArray(layer.pixels) : new Uint8ClampedArray(width * height * 4);
             if (!layer.visible || layer.opacity < 1) {

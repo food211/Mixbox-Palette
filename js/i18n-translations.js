@@ -146,7 +146,6 @@ window.I18N_TRANSLATIONS = {
     "pressureLabel": "Pressure",
     "pressureToggleTitle": "Toggle pen pressure",
     "canvasRestoreFailed": "Could not restore the saved painting; the canvas starts blank.",
-    "layeredProjectNeedsKM": "This painting has several layers. Switch to the KM engine to open it.",
     "layerDefaultName": "Layer {n}"
   },
   "zh": {
@@ -295,7 +294,6 @@ window.I18N_TRANSLATIONS = {
     "pressureLabel": "笔压",
     "pressureToggleTitle": "切换笔压",
     "canvasRestoreFailed": "无法恢复上次保存的画面，画布从空白开始。",
-    "layeredProjectNeedsKM": "这幅画有多个图层，请切换到 KM 引擎打开。",
     "layerDefaultName": "图层 {n}"
   },
   "ja": {
@@ -444,7 +442,6 @@ window.I18N_TRANSLATIONS = {
     "pressureLabel": "筆圧",
     "pressureToggleTitle": "筆圧のオン／オフ",
     "canvasRestoreFailed": "保存した絵を復元できませんでした。キャンバスは白紙から始まります。",
-    "layeredProjectNeedsKM": "この絵には複数のレイヤーがあります。KM エンジンに切り替えて開いてください。",
     "layerDefaultName": "レイヤー {n}"
   }
 };

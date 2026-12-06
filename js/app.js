@@ -446,7 +446,7 @@ async function restoreSavedCanvas(targetPainter) {
         applied = await targetPainter.importCanvasState(saved, untouched);
     } catch (error) {
         console.error('画布存档恢复失败:', error);
-        showAlert(t(error.code === 'layered-project' ? 'layeredProjectNeedsKM' : 'canvasRestoreFailed'));
+        showAlert(t('canvasRestoreFailed'));
         return;
     }
     if (!applied) {

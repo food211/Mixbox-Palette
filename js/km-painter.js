@@ -15,9 +15,9 @@
  * https://github.com/rvanwijnen/spectral.js
  * Copyright (c) Ronald van Wijnen
  */
-// 一层叠到另一层上的合成（图层合成与笔刷读下方视图共用）。a 是上层乘过不透明度的覆盖度。
-// 模式 0 普通"盖上"，1 KM 颜料混合，2+ 是 RGB 混合模式（顺序同 CanvasProject.BLEND_MODES）。
-// 需要 km_mix 在作用域内。
+// 一层叠到另一层上的合成。画笔着色器的 kmView 用它读下方图层（肥鱼画室的图层功能；
+// 这里只有一张画布，u_kmView 始终关闭）。a 是上层乘过不透明度的覆盖度；
+// 模式 0 普通"盖上"，1 KM 颜料混合，2+ 是 RGB 混合模式（顺序同 CanvasProject.BLEND_MODES）。需要 km_mix 在作用域内。
 const KM_COMPOSITE_GLSL = `
         float kmLum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
         vec3 kmSetLum(vec3 c, float l) {
@@ -617,23 +617,22 @@ class KMWebGLPainter extends BaseWebGLPainter {
     /**
      * 画笔 pass 前把涂抹相关的开关传给着色器（u_kmSmear 分支，见 _buildFragmentShader）。
      * this._kmSmear 由 smudgeAlongPath / 湿流动在调用前设置，平时为 null。
-     * u_kmView（画笔读下方图层的合成视图）由图层功能使用，单画布时关闭。
+     * 着色器里的 u_kmView（画笔读下方图层的合成视图）来自肥鱼画室的图层功能，这里只有一张画布，始终关闭。
      */
     drawBrush(...args) {
         const gl = this.gl;
         if (this._kmUniformProgram !== this.program) {
             const at = name => gl.getUniformLocation(this.program, name);
-            this._kmLoc = { view: at('u_kmView'), below: at('u_kmBelow'), opacity: at('u_kmOpacity'),
+            this._kmLoc = { view: at('u_kmView'),
                 smear: at('u_kmSmear'), smearStep: at('u_kmSmearStep'), smearRate: at('u_kmSmearRate'),
                 smearKeep: at('u_kmSmearKeep'), smearWet: at('u_kmSmearWet'), flow: at('u_kmFlow') };
             if (!this._kmLoc.view || !this._kmLoc.smear || !this._kmLoc.smearKeep || !this._kmLoc.smearWet)
-                throw new Error('KM brush shader lacks the smear / layer-view uniforms');
+                throw new Error('KM brush shader lacks the smear uniforms');
             this._kmUniformProgram = this.program;
         }
         const loc = this._kmLoc;
         gl.useProgram(this.program);
-        const view = this._brushView ? this._brushView() : null;
-        gl.uniform1i(loc.view, view ? 1 : 0);
+        gl.uniform1i(loc.view, 0);
         const smear = this._kmSmear;
         gl.uniform1i(loc.smear, smear ? 1 : 0);
         gl.uniform1i(loc.flow, smear?.flow ? 1 : 0);
@@ -643,25 +642,7 @@ class KMWebGLPainter extends BaseWebGLPainter {
             gl.uniform1f(loc.smearKeep, smear.keep);
             gl.uniform1i(loc.smearWet, smear.wet ? 1 : 0);
         }
-        if (!view) return super.drawBrush(...args);
-        // 图层：下方可见图层的合成结果绑到一个空闲纹理槽，画笔把它们与本层当同一张画布
-        const unit = KMWebGLPainter.VIEW_UNIT;
-        gl.uniform1i(loc.below, unit);
-        gl.uniform1f(loc.opacity, view.opacity);
-        gl.activeTexture(gl.TEXTURE0 + unit);
-        gl.bindTexture(gl.TEXTURE_2D, view.texture);
-        // drawBrush 会把自己的拷贝目标绑在当前激活的纹理槽上
-        gl.activeTexture(gl.TEXTURE0);
-        try {
-            return super.drawBrush(...args);
-        } finally {
-            const active = gl.getParameter(gl.ACTIVE_TEXTURE);
-            gl.activeTexture(gl.TEXTURE0 + unit);
-            gl.bindTexture(gl.TEXTURE_2D, null);
-            gl.activeTexture(active);
-            gl.useProgram(this.program);
-            gl.uniform1i(loc.view, 0);
-        }
+        return super.drawBrush(...args);
     }
 
     // ─── 涂抹工具 ─────────────────────────────────
@@ -1000,8 +981,6 @@ class KMWebGLPainter extends BaseWebGLPainter {
     }
 }
 
-// 画笔读下方合成视图时占用的纹理槽（避开画笔 pass 自己用的 0..8）
-KMWebGLPainter.VIEW_UNIT = 9;
 KMWebGLPainter._unionRect = (a, b) => {
     const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
     return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
