@@ -154,7 +154,7 @@ async function main() {
         check('KM smudge pushes paint and fades out', () => true);
 
         // ── wet (watercolor tip) smudge: wets the paper, adds no colour ──
-        await page.evaluate(() => { window.__flow = 0; const o = painter._applyWetBleed; painter._applyWetBleed = function () { if (this._kmWetSmudge) window.__flow++; return o.call(this); }; });
+        await page.evaluate(() => { window.__flow = 0; const o = painter._applyWetBleed; painter._applyWetBleed = function () { if (this._wetSmudge) window.__flow++; return o.call(this); }; });
         await stroke(page, [[100, 100], [100, 170]], { tool: 'smudge', brush: 'watercolor', size: 22 });
         await page.waitForTimeout(800);
         assert(await page.evaluate(() => window.__flow) > 0, 'wet smudge runs the wet-flow pass');
@@ -223,13 +223,26 @@ async function main() {
             { project: false, snapshot: true }, 'switching saves in the new engine format at once');
         await stroke(page, [[80, 470], [320, 470]], { color: '#18a040' });
         assert(!isWhite(await display(page, 200, 470)), 'Mixbox brush paints');
+        await stroke(page, [[480, 300], [740, 300]], { color: '#18a040' });
+        assert(isWhite(await display(page, 520, 330)));
+        await stroke(page, [[520, 300], [520, 390]], { tool: 'smudge', brush: 'circle', size: 20 });
         await stroke(page, [[200, 470], [200, 520]], { tool: 'smudge', brush: 'circle', size: 20 });
+        assert(!isWhite(await display(page, 520, 330)), 'Mixbox smudge carried paint below the stroke');
+        assert(isWhite(await display(page, 520, 480)), 'the Mixbox push dies out before running far');
+        // A watercolor tip wets the paper and the paint already there runs out into it.
+        assert(isWhite(await display(page, 660, 322)) && isWhite(await display(page, 660, 278)));
+        await page.evaluate(() => { window.__flow = 0; const o = painter._applyWetBleed; painter._applyWetBleed = function () { if (this._wetSmudge) window.__flow++; return o.call(this); }; });
+        await stroke(page, [[660, 270], [660, 330]], { tool: 'smudge', brush: 'watercolor', size: 22 });
+        await page.waitForTimeout(800);
+        assert(await page.evaluate(() => window.__flow) > 0, 'Mixbox wet smudge runs the wet-flow pass');
+        assert(!isWhite(await display(page, 660, 322)) && !isWhite(await display(page, 660, 278)), 'Mixbox wet smudge spreads paint both ways');
+        assert(isWhite(await display(page, 660, 450)), 'Mixbox wet smudge lays no brush colour on bare paper');
         await page.evaluate(() => { _canvasDirty = true; return flushCanvasSave(); });
         const mbSeen = await display(page, 200, 470);
         await page.reload(); await ready(page);
         await page.waitForFunction(() => !(painter.readPixelByte(200, 470).r > 250 && painter.readPixelByte(200, 470).g > 250), null, { timeout: 10000 });
         assert(near(await display(page, 200, 470), mbSeen, 4), 'Mixbox snapshot restore');
-        check('Mixbox engine paints, smudges, saves, restores', () => true);
+        check('Mixbox engine paints, smudges (push and wet), saves, restores', () => true);
 
         // ── back to KM: opaque picture becomes full-coverage pigment ──
         await page.click('#engineBtn');

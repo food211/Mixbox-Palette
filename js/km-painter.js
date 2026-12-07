@@ -140,19 +140,7 @@ class KMWebGLPainter extends BaseWebGLPainter {
         uniform sampler2D u_kmBelow;
         uniform bool u_kmView;
         uniform float u_kmOpacity;
-        uniform bool u_kmSmear;
-        uniform vec2 u_kmSmearStep;
-        uniform float u_kmSmearRate;
-        uniform float u_kmSmearKeep;
-        uniform bool u_kmSmearWet;
-        uniform bool u_kmFlow;
-        float kmHash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
-        float kmNoise(vec2 p) {
-            vec2 i = floor(p), f = fract(p);
-            f = f * f * (3.0 - 2.0 * f);
-            return mix(mix(kmHash(i), kmHash(i + vec2(1.0, 0.0)), f.x),
-                mix(kmHash(i + vec2(0.0, 1.0)), kmHash(i + vec2(1.0, 1.0)), f.x), f.y);
-        }
+        ${DRAG_GLSL}
         ${KM_COMPOSITE_GLSL}
         vec4 kmView(vec2 uv) {
             vec4 layer = texture(u_canvasTexture, uv);
@@ -367,7 +355,7 @@ class KMWebGLPainter extends BaseWebGLPainter {
                 ? step(0.5, brushSample.a)
                 : brushSample.a;
 
-            if (brushAlpha < 0.01 && !u_kmFlow) discard;
+            if (brushAlpha < 0.01 && !u_wetFlow) discard;
 
             vec2 canvasUV = v_canvasCoord / u_resolution;
             canvasUV.y = 1.0 - canvasUV.y;
@@ -380,34 +368,17 @@ class KMWebGLPainter extends BaseWebGLPainter {
                 : 1.0;
 
             float aBrush = radialFalloff * brushAlpha;
-            if (u_kmSmear) {
+            if (u_drag) {
                 // Smudge drags paint: each dab takes the paint one step behind it and
                 // mixes it into what lies under the brush. Paint and coverage travel
                 // together, so dragging out of a stroke carries the stroke along and
                 // dragging bare paper in thins it.
-                vec2 pull = u_kmSmearStep;
+                vec2 pull = u_dragStep;
                 float flow = 1.0;
                 vec4 here = kmView(canvasUV);
-                if (u_kmFlow) {
-                    // Wet flow, run over the whole canvas each frame while the paper
-                    // dries: paint moves a little where the paper is wet, more the
-                    // wetter it is, unevenly as paper fibres take water. Each pixel
-                    // pulls from its own direction, and only from paper that is wet too.
-                    float wetHere = texture(u_wetHeatmap, canvasUV).r;
-                    if (wetHere < 0.02) discard;
-                    // The frame sets the direction; a pixel only leans off it a little and
-                    // the fibre varies smoothly, so the grain stays fine, not speckled.
-                    // The grain belongs to paint soaking into paper: inside full-bodied
-                    // paint the pixels flow together, or the mix shimmers as it settles.
-                    float grain = 1.0 - smoothstep(0.5, 0.95, here.a);
-                    float turn = (kmHash(floor(v_canvasCoord)) - 0.5) * 1.6 * grain;
-                    float fibre = mix(0.5, kmNoise(v_canvasCoord / 5.0), grain);
-                    float c = cos(turn), s = sin(turn);
-                    pull = vec2(c * pull.x - s * pull.y, s * pull.x + c * pull.y) * mix(0.7, 1.3, fibre);
-                    vec2 wetUV = (v_canvasCoord - pull) / u_resolution;
-                    wetUV.y = 1.0 - wetUV.y;
-                    float wetThere = texture(u_wetHeatmap, clamp(wetUV, 0.0, 1.0)).r;
-                    flow = smoothstep(0.02, 0.2, wetHere) * step(0.02, wetThere) * mix(0.7, 1.3, fibre);
+                if (u_wetFlow) {
+                    pull = wetFlowPull(pull, here.a, flow);
+                    if (flow <= 0.0) discard;
                 }
                 vec2 sourceUV = (v_canvasCoord - pull) / u_resolution;
                 sourceUV.y = 1.0 - sourceUV.y;
@@ -419,23 +390,23 @@ class KMWebGLPainter extends BaseWebGLPainter {
                 // Wet paint thins by the hop instead: paint arrives at a share of what
                 // its neighbour holds, so it settles into a halo that pales outwards
                 // however long the paper stays wet.
-                if (carried.a > here.a) carried.a = u_kmSmearWet
-                    ? max(here.a, carried.a * u_kmSmearKeep)
-                    : here.a + (carried.a - here.a) * u_kmSmearKeep;
+                if (carried.a > here.a) carried.a = u_dragWet
+                    ? max(here.a, carried.a * u_dragKeep)
+                    : here.a + (carried.a - here.a) * u_dragKeep;
                 vec4 layer = texture(u_canvasTexture, canvasUV);
                 vec4 layerSource = inside ? texture(u_canvasTexture, sourceUV) : layer;
                 // A clean brush pushes with its whole face, easing off only near the rim;
                 // the tip texture decides where bristles touch.
                 float face = 1.0 - smoothstep(0.6, 1.0, distToCenter / max(u_brushRadius, 0.0001));
                 // A wet tip has no dry bristles to streak with.
-                float touch = u_kmSmearWet ? 1.0 : brushAlpha;
-                float k = clamp((u_kmFlow ? flow : touch * face) * u_kmSmearRate, 0.0, 1.0);
+                float touch = u_dragWet ? 1.0 : brushAlpha;
+                float k = clamp((u_wetFlow ? flow : touch * face) * u_dragRate, 0.0, 1.0);
                 // Water carries a little paint out of thick paint into wet paper, but
                 // thick paint is a store: the thinner paint or paper beside it barely
                 // washes it out. That holds for how much paint there is only: colours
                 // below still mix both ways by the amounts present, or a hard one-way
                 // edge forms wherever two colours differ slightly in body.
-                float thin = u_kmSmearWet && carried.a < here.a ? k * 0.12 : k;
+                float thin = u_dragWet && carried.a < here.a ? k * 0.12 : k;
                 float alpha = mix(here.a, carried.a, thin);
                 float layerAlpha = mix(layer.a, layerSource.a, layerSource.a < layer.a ? thin : k);
                 if (alpha <= 0.0 && layer.a <= 0.0) discard;
@@ -612,144 +583,6 @@ class KMWebGLPainter extends BaseWebGLPainter {
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         }
         gl.bindTexture(gl.TEXTURE_2D, null);
-    }
-
-    /**
-     * 画笔 pass 前把涂抹相关的开关传给着色器（u_kmSmear 分支，见 _buildFragmentShader）。
-     * this._kmSmear 由 smudgeAlongPath / 湿流动在调用前设置，平时为 null。
-     * 着色器里的 u_kmView（画笔读下方图层的合成视图）来自肥鱼画室的图层功能，这里只有一张画布，始终关闭。
-     */
-    drawBrush(...args) {
-        const gl = this.gl;
-        if (this._kmUniformProgram !== this.program) {
-            const at = name => gl.getUniformLocation(this.program, name);
-            this._kmLoc = { view: at('u_kmView'),
-                smear: at('u_kmSmear'), smearStep: at('u_kmSmearStep'), smearRate: at('u_kmSmearRate'),
-                smearKeep: at('u_kmSmearKeep'), smearWet: at('u_kmSmearWet'), flow: at('u_kmFlow') };
-            if (!this._kmLoc.view || !this._kmLoc.smear || !this._kmLoc.smearKeep || !this._kmLoc.smearWet)
-                throw new Error('KM brush shader lacks the smear uniforms');
-            this._kmUniformProgram = this.program;
-        }
-        const loc = this._kmLoc;
-        gl.useProgram(this.program);
-        gl.uniform1i(loc.view, 0);
-        const smear = this._kmSmear;
-        gl.uniform1i(loc.smear, smear ? 1 : 0);
-        gl.uniform1i(loc.flow, smear?.flow ? 1 : 0);
-        if (smear) {
-            gl.uniform2f(loc.smearStep, smear.x, smear.y);
-            gl.uniform1f(loc.smearRate, smear.rate);
-            gl.uniform1f(loc.smearKeep, smear.keep);
-            gl.uniform1i(loc.smearWet, smear.wet ? 1 : 0);
-        }
-        return super.drawBrush(...args);
-    }
-
-    // ─── 涂抹工具 ─────────────────────────────────
-
-    /**
-     * 涂抹：沿路径每隔几个像素落一点，每点把身后一步的颜料按比例 rate 带进笔下的颜料里
-     * （着色器 u_kmSmear 分支）。笔刷经过时一个像素会被 footprint/step 个点扫到，所以一遍
-     * 大约把颜料往前推 footprint × rate，路上遇到的颜色一起混：rate 就是一遍推多远（占笔刷的比例），
-     * 与点距无关。推到更薄的颜料或白纸上时颜料也在约 spread 的距离里变薄，所以每次推都会渐渐消失。
-     * 力度 0..100 同时拉长两者。
-     * 笔尖随拖动方向转，所以有纹理的笔尖每根刷毛走在自己的线上、留下丝痕；圆笔尖抹得均匀。
-     * 湿的（水彩）笔尖既不留丝痕也不推：每点从不同方向（按黄金角转）拉一小段，
-     * 一遍下来笔下的颜色向四周柔和地渗开、相遇处混合，像湿颜料那样；同时把纸打湿（见 _wetPaper）。
-     */
-    smudgeAlongPath(x1, y1, x2, y2, size, strength, brushCanvas, wet = false) {
-        const dx = x2 - x1, dy = y2 - y1;
-        const distance = Math.hypot(dx, dy);
-        if (!distance) return null;
-        const footprint = size * 2;
-        const spacing = Math.max(1, footprint * (wet ? 0.02 : 0.04));
-        const steps = Math.ceil(distance / spacing);
-        const step = { x: dx / steps, y: dy / steps };
-        const travel = Math.hypot(step.x, step.y);
-        const amount = Math.min(Math.max(strength, 0), 100) / 100;
-        const rate = 0.15 + 0.65 * amount;
-        const spread = footprint * (0.2 + 0.6 * amount) * (wet ? 1.5 : 1);
-        const keep = Math.exp(-travel / spread);
-        const angle = Math.atan2(dy, dx);
-        // 原地打转不前进，所以与推不同，每点要按它代表的距离计数，步长多细结果都一样
-        const run = footprint * 0.07;
-        const wetRate = 1 - Math.pow(1 - rate, travel / (footprint * 0.04));
-        let rect = null;
-        try {
-            for (let index = 1; index <= steps; index++) {
-                if (wet) {
-                    const turn = (this._kmSmearTurn = (this._kmSmearTurn || 0) + 1) * 2.399963;
-                    this._kmSmear = { x: Math.cos(turn) * run, y: Math.sin(turn) * run, rate: wetRate, keep: 0.93, wet };
-                } else this._kmSmear = { ...step, rate, keep, wet };
-                const x = x1 + step.x * index, y = y1 + step.y * index;
-                const dirty = this.drawBrush(x, y, footprint,
-                    { r: 0, g: 0, b: 0 }, brushCanvas, true, { x: 0, y: 0 }, 0, false, 1.0, false, 0, 0, angle);
-                if (dirty) rect = rect ? KMWebGLPainter._unionRect(rect, dirty) : dirty;
-                // 水会渗出笔尖之外，所以湿区比笔刷宽
-                if (wet) this._wetPaper(x, y, footprint * 1.6, brushCanvas);
-            }
-        } finally {
-            this._kmSmear = null;
-        }
-        return rect;
-    }
-
-    /**
-     * 湿涂抹像水彩笔那样打湿纸面，之后几帧里已有的颜料顺着湿处渗开（画家自己的湿纸 pass）。
-     * 它不加颜色：_wetIsDrawing 保持关闭（这个开关管着上笔刷颜色的 pass），抬笔时也不做颜色沉积。
-     */
-    _wetPaper(x, y, size, brushCanvas) {
-        if (this._kmSmudgeStart) {
-            this._kmSmudgeStart = false;
-            this.clearWetHeatmap();
-            this.clearDepositHeatmap();
-            this._wetHeatFrames = 0;
-            this._wetHeatCap = undefined;
-            this._wetPaperActive = true;
-            this._wetIsDrawing = false;
-            // 渗开 pass 只在设了湿颜色时运行，它并不读这个颜色
-            this._wetColor = this._wetColor || { r: 0, g: 0, b: 0 };
-            this._kmWetSmudge = true;
-            this.startHeatmapFadeOut();
-        }
-        if (this._wetHeatCap === undefined) this._wetHeatCap = this._wetHeatCapBase ?? WET_HEAT_CAP_STEP;
-        this.updateWetHeatmap(x, y, size, brushCanvas, true);
-    }
-
-    /**
-     * 画家每帧的渗开 pass 只是把水彩笔的散点抹匀；真正让水彩笔颜色扩散的，是它不断往湿区里上的颜色。
-     * 涂抹不上颜色，所以在它的水变干之前改由已有颜料流动：每帧对全画布跑一遍画笔着色器的涂抹分支
-     * （u_kmFlow），湿图说哪里湿就在哪里移动并按 KM 混合颜料。湿图本身、它的扩散和变干仍归画家。
-     */
-    _applyWetBleed() {
-        if (!this._kmWetSmudge) return super._applyWetBleed();
-        if (!this.lastBrushCanvas) return;
-        const turn = (this._kmSmearTurn = (this._kmSmearTurn || 0) + 1) * 2.399963;
-        const reach = 6 * (this._wetSizeScale ?? 1);
-        const { width, height } = this.canvas;
-        this._kmSmear = { x: Math.cos(turn) * reach, y: Math.sin(turn) * reach, rate: 0.6, keep: 0.9, wet: true, flow: true };
-        try {
-            this.drawBrush(width / 2, height / 2, 2 * Math.max(width, height), { r: 0, g: 0, b: 0 }, this.lastBrushCanvas, true);
-        } finally {
-            this._kmSmear = null;
-        }
-    }
-
-    captureSmudgeSnapshot() {
-        this._kmSmudgeStart = true;
-        return super.captureSmudgeSnapshot();
-    }
-
-    /**
-     * 水彩笔落笔时清湿图，但沉积图留给它自己抬笔时的 pass；湿涂抹没有那个 pass，
-     * 所以它留下的沉积图在下一笔开始前在这里清掉。
-     */
-    clearWetHeatmap() {
-        super.clearWetHeatmap();
-        if (this._kmWetSmudge) {
-            this._kmWetSmudge = false;
-            this.clearDepositHeatmap();
-        }
     }
 
     async _loadLUT() {
@@ -980,11 +813,6 @@ class KMWebGLPainter extends BaseWebGLPainter {
         return out;
     }
 }
-
-KMWebGLPainter._unionRect = (a, b) => {
-    const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
-    return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
-};
 
 window.KMWebGLPainter = KMWebGLPainter;
 console.log('KMWebGLPainter 加载成功');

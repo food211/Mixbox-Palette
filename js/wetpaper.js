@@ -970,6 +970,7 @@ function _initWetBleedProgram() {
  * 先画的像素经过更多帧扩散 → 渗得远；后画的 → 只渗一点。
  */
 function _applyWetBleed() {
+    if (this._wetSmudge) return this._applyWetSmudgeFlow();
     if (!this._wetBleedProgram) return;
 
     const gl = this.gl;
@@ -1295,6 +1296,52 @@ function clearWetHeatmap() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffers.wetMaskHeatTemp);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    // 水彩笔落笔时清湿图，但沉积图留给它自己抬笔时的 pass；湿涂抹没有那个 pass，
+    // 所以它留下的沉积图在下一笔开始前在这里清掉。
+    if (this._wetSmudge) {
+        this._wetSmudge = false;
+        this.clearDepositHeatmap();
+    }
+}
+
+/**
+ * 湿涂抹像水彩笔那样打湿纸面，之后几帧里已有的颜料顺着湿处渗开（_applyWetSmudgeFlow）。
+ * 它不加颜色：_wetIsDrawing 保持关闭（这个开关管着上笔刷颜色的 pass），抬笔时也不做颜色沉积。
+ */
+function _wetPaper(x, y, size, brushCanvas) {
+    if (this._smudgeStart) {
+        this._smudgeStart = false;
+        this.clearWetHeatmap();
+        this.clearDepositHeatmap();
+        this._wetHeatFrames = 0;
+        this._wetHeatCap = undefined;
+        this._wetPaperActive = true;
+        this._wetIsDrawing = false;
+        // 渗开 pass 只在设了湿颜色时运行，它并不读这个颜色
+        this._wetColor = this._wetColor || { r: 0, g: 0, b: 0 };
+        this._wetSmudge = true;
+        this.startHeatmapFadeOut();
+    }
+    if (this._wetHeatCap === undefined) this._wetHeatCap = this._wetHeatCapBase ?? WET_HEAT_CAP_STEP;
+    this.updateWetHeatmap(x, y, size, brushCanvas, true);
+}
+
+/**
+ * 画家每帧的渗开 pass 只是把水彩笔的散点抹匀；真正让水彩笔颜色扩散的，是它不断往湿区里上的颜色。
+ * 涂抹不上颜色，所以在它的水变干之前改由已有颜料流动：每帧对全画布跑一遍画笔着色器的涂抹分支
+ * （u_wetFlow），湿图说哪里湿就在哪里移动并按引擎的方式混合颜料。湿图本身、它的扩散和变干仍归画家。
+ */
+function _applyWetSmudgeFlow() {
+    if (!this.lastBrushCanvas) return;
+    const turn = (this._dragTurn = (this._dragTurn || 0) + 1) * 2.399963;
+    const reach = 6 * (this._wetSizeScale ?? 1);
+    const { width, height } = this.canvas;
+    this._drag = { x: Math.cos(turn) * reach, y: Math.sin(turn) * reach, rate: 0.6, keep: 0.9, wet: true, flow: true };
+    try {
+        this.drawBrush(width / 2, height / 2, 2 * Math.max(width, height), { r: 0, g: 0, b: 0 }, this.lastBrushCanvas, true);
+    } finally {
+        this._drag = null;
+    }
 }
 
 /**
@@ -1569,6 +1616,8 @@ Object.assign(BaseWebGLPainter.prototype, {
     _applyDepositColorPass,
     _initWetBleedProgram,
     _applyWetBleed,
+    _wetPaper,
+    _applyWetSmudgeFlow,
     _initDripBleedProgram,
     _applyDripBleed,
     setWetPaperActive,

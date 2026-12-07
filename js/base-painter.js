@@ -30,6 +30,52 @@ function composeOnPaper(pixels) {
     return pixels;
 }
 
+/**
+ * 涂抹（拖动颜料）两个引擎共用的着色器片段：开关 uniform、纸纹噪声和湿流动的方向。
+ * 插在引擎着色器里 u_resolution / u_wetHeatmap 声明之后；怎么混色、颜料多少怎么算由引擎自己决定。
+ * u_drag：这一点把身后 u_dragStep 处的颜料按 u_dragRate 带进笔下，推进更薄处时按 u_dragKeep 变薄；
+ * u_dragWet：水彩笔头，不留丝痕；u_wetFlow：湿涂抹之后每帧对全画布跑的流动 pass。
+ */
+const DRAG_GLSL = `
+        uniform bool u_drag;
+        uniform vec2 u_dragStep;
+        uniform float u_dragRate;
+        uniform float u_dragKeep;
+        uniform bool u_dragWet;
+        uniform bool u_wetFlow;
+        float paperHash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+        float paperNoise(vec2 p) {
+            vec2 i = floor(p), f = fract(p);
+            f = f * f * (3.0 - 2.0 * f);
+            return mix(mix(paperHash(i), paperHash(i + vec2(1.0, 0.0)), f.x),
+                mix(paperHash(i + vec2(0.0, 1.0)), paperHash(i + vec2(1.0, 1.0)), f.x), f.y);
+        }
+        // Wet flow, run over the whole canvas each frame while the paper dries: paint
+        // moves a little where the paper is wet, more the wetter it is, unevenly as paper
+        // fibres take water. Each pixel pulls from its own direction, and only from paper
+        // that is wet too; flow comes back 0 where nothing should move.
+        // The frame sets the direction; a pixel only leans off it a little and the fibre
+        // varies smoothly, so the grain stays fine, not speckled. The grain belongs to paint
+        // soaking into paper: inside full-bodied paint (body near 1) the pixels flow
+        // together, or the mix shimmers as it settles.
+        vec2 wetFlowPull(vec2 pull, float body, out float flow) {
+            vec2 hereUV = v_canvasCoord / u_resolution;
+            hereUV.y = 1.0 - hereUV.y;
+            float wetHere = texture(u_wetHeatmap, hereUV).r;
+            if (wetHere < 0.02) { flow = 0.0; return pull; }
+            float grain = 1.0 - smoothstep(0.5, 0.95, body);
+            float turn = (paperHash(floor(v_canvasCoord)) - 0.5) * 1.6 * grain;
+            float fibre = mix(0.5, paperNoise(v_canvasCoord / 5.0), grain);
+            float c = cos(turn), s = sin(turn);
+            pull = vec2(c * pull.x - s * pull.y, s * pull.x + c * pull.y) * mix(0.7, 1.3, fibre);
+            vec2 wetUV = (v_canvasCoord - pull) / u_resolution;
+            wetUV.y = 1.0 - wetUV.y;
+            float wetThere = texture(u_wetHeatmap, clamp(wetUV, 0.0, 1.0)).r;
+            flow = smoothstep(0.02, 0.2, wetHere) * step(0.02, wetThere) * mix(0.7, 1.3, fibre);
+            return pull;
+        }
+`;
+
 class BaseWebGLPainter {
     constructor(canvas) {
         this._instanceId = ++_painterInstanceSeq;
@@ -231,7 +277,17 @@ class BaseWebGLPainter {
             u_wetBleedMix:        gl.getUniformLocation(this.program, 'u_wetBleedMix'),
             u_wetColdMix:         gl.getUniformLocation(this.program, 'u_wetColdMix'),
             u_wetSmearReach:      gl.getUniformLocation(this.program, 'u_wetSmearReach'),
+            u_drag:               gl.getUniformLocation(this.program, 'u_drag'),
+            u_dragStep:           gl.getUniformLocation(this.program, 'u_dragStep'),
+            u_dragRate:           gl.getUniformLocation(this.program, 'u_dragRate'),
+            u_dragKeep:           gl.getUniformLocation(this.program, 'u_dragKeep'),
+            u_dragWet:            gl.getUniformLocation(this.program, 'u_dragWet'),
+            u_wetFlow:            gl.getUniformLocation(this.program, 'u_wetFlow'),
         };
+        // 涂抹整条走这几个 uniform：引擎着色器漏接时 GL 会静默忽略，涂抹就悄悄变成什么都不做
+        for (const name of ['u_drag', 'u_dragStep', 'u_dragRate', 'u_dragKeep', 'u_dragWet', 'u_wetFlow']) {
+            if (!this.locations[name]) throw new Error(`${this.constructor.name} brush shader lacks ${name}`);
+        }
 
         for (const name of this._getExtraUniformNames()) {
             this.locations[name] = gl.getUniformLocation(this.program, name);
@@ -446,6 +502,8 @@ class BaseWebGLPainter {
      * 同时清零热度图，让新笔从热度 0 开始累积。
      */
     captureSmudgeSnapshot() {
+        // 湿涂抹在这一笔第一次打湿纸面时重置湿图（见 wetpaper.js 的 _wetPaper）
+        this._smudgeStart = true;
         // 新笔触开始，取消定时清零，确保衰减 RAF 在运行
         this._resetHeatmapFade();
         this.startHeatmapFadeOut();
@@ -467,6 +525,58 @@ class BaseWebGLPainter {
         gl.clearColor(0, 0, 0, 1);
         gl.clear(gl.COLOR_BUFFER_BIT);
 
+    }
+
+    /**
+     * 涂抹：沿路径每隔几个像素落一点，每点把身后一步的颜料按比例 rate 带进笔下的颜料里
+     * （引擎着色器的 u_drag 分支）。笔刷经过时一个像素会被 footprint/step 个点扫到，所以一遍
+     * 大约把颜料往前推 footprint × rate，路上遇到的颜色一起混：rate 就是一遍推多远（占笔刷的比例），
+     * 与点距无关。推到更薄的颜料或白纸上时颜料也在约 spread 的距离里变薄，所以每次推都会渐渐消失。
+     * 力度 0..100 同时拉长两者。
+     * 笔尖随拖动方向转，所以有纹理的笔尖每根刷毛走在自己的线上、留下丝痕；圆笔尖抹得均匀。
+     * 湿的（水彩）笔尖既不留丝痕也不推：每点从不同方向（按黄金角转）拉一小段，
+     * 一遍下来笔下的颜色向四周柔和地渗开、相遇处混合，像湿颜料那样；同时把纸打湿（见 _wetPaper）。
+     */
+    smudgeAlongPath(x1, y1, x2, y2, size, strength, brushCanvas, wet = false) {
+        const dx = x2 - x1, dy = y2 - y1;
+        const distance = Math.hypot(dx, dy);
+        if (!distance) return null;
+        const footprint = size * 2;
+        const spacing = Math.max(1, footprint * (wet ? 0.02 : 0.04));
+        const steps = Math.ceil(distance / spacing);
+        const step = { x: dx / steps, y: dy / steps };
+        const travel = Math.hypot(step.x, step.y);
+        const amount = Math.min(Math.max(strength, 0), 100) / 100;
+        const rate = 0.15 + 0.65 * amount;
+        const spread = footprint * (0.2 + 0.6 * amount) * (wet ? 1.5 : 1);
+        const keep = Math.exp(-travel / spread);
+        const angle = Math.atan2(dy, dx);
+        // 原地打转不前进，所以与推不同，每点要按它代表的距离计数，步长多细结果都一样
+        const run = footprint * 0.07;
+        const wetRate = 1 - Math.pow(1 - rate, travel / (footprint * 0.04));
+        let rect = null;
+        try {
+            for (let index = 1; index <= steps; index++) {
+                if (wet) {
+                    const turn = (this._dragTurn = (this._dragTurn || 0) + 1) * 2.399963;
+                    this._drag = { x: Math.cos(turn) * run, y: Math.sin(turn) * run, rate: wetRate, keep: 0.93, wet };
+                } else this._drag = { ...step, rate, keep, wet };
+                const x = x1 + step.x * index, y = y1 + step.y * index;
+                const dirty = this.drawBrush(x, y, footprint,
+                    { r: 0, g: 0, b: 0 }, brushCanvas, true, { x: 0, y: 0 }, 0, false, 1.0, false, 0, 0, angle);
+                if (dirty) rect = rect ? BaseWebGLPainter._unionRect(rect, dirty) : dirty;
+                // 水会渗出笔尖之外，所以湿区比笔刷宽
+                if (wet) this._wetPaper(x, y, footprint * 1.6, brushCanvas);
+            }
+        } finally {
+            this._drag = null;
+        }
+        return rect;
+    }
+
+    static _unionRect(a, b) {
+        const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+        return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
     }
 
     /**
@@ -543,6 +653,15 @@ class BaseWebGLPainter {
         gl.uniform1f(this.locations.u_smudgeSampleRadius, smudgeSampleRadius);
         gl.uniform1f(this.locations.u_smudgeAngle, u_isSmudge ? smudgeAngle : brushRotation);
         gl.uniform1f(this.locations.u_smudgeMix, smudgeMix);
+        const drag = this._drag;
+        gl.uniform1i(this.locations.u_drag, drag ? 1 : 0);
+        gl.uniform1i(this.locations.u_wetFlow, drag?.flow ? 1 : 0);
+        if (drag) {
+            gl.uniform2f(this.locations.u_dragStep, drag.x, drag.y);
+            gl.uniform1f(this.locations.u_dragRate, drag.rate);
+            gl.uniform1f(this.locations.u_dragKeep, drag.keep);
+            gl.uniform1i(this.locations.u_dragWet, drag.wet ? 1 : 0);
+        }
 
         // 涂抹快照纹理固定绑定到 TEXTURE3，供 shader 采样冻结的起始画布
         gl.activeTexture(gl.TEXTURE3);

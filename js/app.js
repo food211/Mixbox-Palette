@@ -153,7 +153,6 @@ const _brushSizeAccessor = {
     set watercolorWetness(v) { toolStates.watercolor.wetness = v; },
 };
 Object.defineProperties(globalThis, Object.getOwnPropertyDescriptors(_brushSizeAccessor));
-let _smudgeAngle = 0;  // 涂抹喷溅纹理旋转角，每步随机
 
 // 历史记录 - 由 painter 的 GPU 纹理池管理，此处不再持有数据
 
@@ -1430,7 +1429,7 @@ function bindEvents() {
                 const endY = lastY + (stepY - lastY) * reachedRatio;
 
                 addStrokePoint(endX, endY);
-                smudgeAlongPath(lastX, lastY, endX, endY, pressure);
+                smudgeAlongPath(lastX, lastY, endX, endY);
                 lastX = endX;
                 lastY = endY;
                 _tipX = endX;
@@ -2397,7 +2396,6 @@ function beginStroke(type, color = null, startX = 0, startY = 0, pressure = 1.0)
     currentStrokeBrushCanvas = brushManager.createBrushTexture(canvasSize, currentBrush);
 
     if (type === 'smudge') {
-        _smudgeAngle = 0;
         // 只记录起始坐标，用于距离衰减计算
         smudgeSnapshotCache = { startX, startY };
         currentStroke.canvasSnapshot = smudgeSnapshotCache;
@@ -2726,81 +2724,13 @@ function drawBrush(x, y, color, prevX = x, prevY = y, pressure = 1.0) {
 /**
  * 涂抹工具：沿着路径涂抹
  */
-function smudgeAlongPath(x1, y1, x2, y2, pressure = 1.0) {
+function smudgeAlongPath(x1, y1, x2, y2) {
     if (!painter) return;
-    if (typeof painter.smudgeAlongPath === 'function') {
-        // 涂抹不响应压感：稳定的粗细与力度让拖动均匀
-        const brushCanvas = currentStrokeBrushCanvas
-            || brushManager.createBrushTexture(Math.max(2, Math.round(brushSize / 2) * 2), currentBrush);
-        return painter.smudgeAlongPath(x1, y1, x2, y2, brushSize, smudgeStrength, brushCanvas,
-            currentBrush.type === 'watercolor');
-    }
-
-    const distance = Math.sqrt(Math.pow(x2 - x1, 2) + Math.pow(y2 - y1, 2));
-    const smudgeBaseSpacing = currentBrush.type === 'dry'
-        ? brushSize * 0.15
-        : currentBrush.type === 'splatter'
-        ? brushSize * 0.3
-        : brushSize * 0.25;
-    const smudgeStep = Math.max(1, brushSize * 0.05, smudgeBaseSpacing * smudgeSpacingRatio);
-    const steps = Math.max(1, Math.floor(distance / smudgeStep));
-
-    let unionRect = null;
-    for (let i = 0; i <= steps; i++) {
-        const ratio = i / steps;
-        const x = x1 + (x2 - x1) * ratio;
-        const y = y1 + (y2 - y1) * ratio;
-        const r = smudgeAtPoint(x, y, x2 - x1, y2 - y1, pressure);
-        if (r) {
-            unionRect = unionRect ? unionDirtyRect(unionRect, r) : r;
-        }
-    }
-}
-
-/**
- * 在指定点执行涂抹：复用笔刷 smear 逻辑，把移动方向后方的颜色带到当前位置。
- * density=0（baseMixStrength=0）→ 纯 smear，不混入新颜料，不会反复混浊。
- *
- * 涂抹工具不响应压感（size/strength 固定按用户滑条设置），避免 Pencil 压力抖动导致
- * 画笔粗细/力度忽大忽小，影响涂抹连贯性。
- */
-function smudgeAtPoint(x, y, dx, dy, pressure = 1.0) {
-    if (!painter) return;
-
-    const len = Math.sqrt(dx * dx + dy * dy);
-    const dirX = len > 0 ? dx / len : 0;
-    const dirY = len > 0 ? dy / len : 0;
-
-    // 涂抹屏蔽压感：size/strength 固定使用用户设置值
-    const sizeScale = 1.0;
-    const strengthScale = 1.0;
-    const effectiveSize = brushSize * sizeScale;
-    const effectiveStrength = smudgeStrength * strengthScale;
-
-    // smudgeCanvas 用的 size 量化到 2px 网格（防连续压力值导致 cache key 每帧不同）
-    const canvasSize = Math.max(2, Math.round(effectiveSize / 2) * 2);
+    // 涂抹不响应压感：稳定的粗细与力度让拖动均匀
     const brushCanvas = currentStrokeBrushCanvas
-        || brushManager.createBrushTexture(canvasSize, currentBrush);
-
-    const smearLen = effectiveSize * 0.5 * (effectiveStrength / 100) * 0.3;
-
-    // smudgeMix：后方颜色参与物理混色的比例，低强度保留更多当前位置颜色感
-    // 映射到原始 smudgeStrength 30~60 对应的区间 0.32~0.44
-    const smudgeMix = 0.32 + (effectiveStrength / 100) * 0.12;
-
-    const prevStrength = painter.getMixStrength();
-    painter.setMixStrength(0); // density=0 → 纯 smear 分支
-    const result = painter.drawBrush(
-        x, y, effectiveSize * 2,
-        { r: 0, g: 0, b: 0 },
-        brushCanvas,
-        true,
-        { x: dirX, y: dirY }, smearLen,
-        false,  // disableSmear=false，走 smear 路径
-        1.0, true, effectiveSize, 0, 0, smudgeMix
-    );
-    painter.setMixStrength(prevStrength);
-    return result;
+        || brushManager.createBrushTexture(Math.max(2, Math.round(brushSize / 2) * 2), currentBrush);
+    return painter.smudgeAlongPath(x1, y1, x2, y2, brushSize, smudgeStrength, brushCanvas,
+        currentBrush.type === 'watercolor');
 }
 
 // ============ Instructions 折叠 ============
