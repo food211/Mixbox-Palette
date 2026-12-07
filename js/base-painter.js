@@ -16,6 +16,66 @@
  */
 let _painterInstanceSeq = 0;
 
+/** 直通 RGBA 颜料按覆盖度铺到白纸上，变成不透明像素（就地，返回同一数组） */
+function composeOnPaper(pixels) {
+    for (let i = 0; i < pixels.length; i += 4) {
+        const a = pixels[i + 3];
+        if (a === 255) continue;
+        const k = a / 255;
+        pixels[i] = Math.round(255 - (255 - pixels[i]) * k);
+        pixels[i + 1] = Math.round(255 - (255 - pixels[i + 1]) * k);
+        pixels[i + 2] = Math.round(255 - (255 - pixels[i + 2]) * k);
+        pixels[i + 3] = 255;
+    }
+    return pixels;
+}
+
+/**
+ * 涂抹（拖动颜料）两个引擎共用的着色器片段：开关 uniform、纸纹噪声和湿流动的方向。
+ * 插在引擎着色器里 u_resolution / u_wetHeatmap 声明之后；怎么混色、颜料多少怎么算由引擎自己决定。
+ * u_drag：这一点把身后 u_dragStep 处的颜料按 u_dragRate 带进笔下，推进更薄处时按 u_dragKeep 变薄；
+ * u_dragWet：水彩笔头，不留丝痕；u_wetFlow：湿涂抹之后每帧对全画布跑的流动 pass。
+ */
+const DRAG_GLSL = `
+        uniform bool u_drag;
+        uniform vec2 u_dragStep;
+        uniform float u_dragRate;
+        uniform float u_dragKeep;
+        uniform bool u_dragWet;
+        uniform bool u_wetFlow;
+        float paperHash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+        float paperNoise(vec2 p) {
+            vec2 i = floor(p), f = fract(p);
+            f = f * f * (3.0 - 2.0 * f);
+            return mix(mix(paperHash(i), paperHash(i + vec2(1.0, 0.0)), f.x),
+                mix(paperHash(i + vec2(0.0, 1.0)), paperHash(i + vec2(1.0, 1.0)), f.x), f.y);
+        }
+        // Wet flow, run over the whole canvas each frame while the paper dries: paint
+        // moves a little where the paper is wet, more the wetter it is, unevenly as paper
+        // fibres take water. Each pixel pulls from its own direction, and only from paper
+        // that is wet too; flow comes back 0 where nothing should move.
+        // The frame sets the direction; a pixel only leans off it a little and the fibre
+        // varies smoothly, so the grain stays fine, not speckled. The grain belongs to paint
+        // soaking into paper: inside full-bodied paint (body near 1) the pixels flow
+        // together, or the mix shimmers as it settles.
+        vec2 wetFlowPull(vec2 pull, float body, out float flow) {
+            vec2 hereUV = v_canvasCoord / u_resolution;
+            hereUV.y = 1.0 - hereUV.y;
+            float wetHere = texture(u_wetHeatmap, hereUV).r;
+            if (wetHere < 0.02) { flow = 0.0; return pull; }
+            float grain = 1.0 - smoothstep(0.5, 0.95, body);
+            float turn = (paperHash(floor(v_canvasCoord)) - 0.5) * 1.6 * grain;
+            float fibre = mix(0.5, paperNoise(v_canvasCoord / 5.0), grain);
+            float c = cos(turn), s = sin(turn);
+            pull = vec2(c * pull.x - s * pull.y, s * pull.x + c * pull.y) * mix(0.7, 1.3, fibre);
+            vec2 wetUV = (v_canvasCoord - pull) / u_resolution;
+            wetUV.y = 1.0 - wetUV.y;
+            float wetThere = texture(u_wetHeatmap, clamp(wetUV, 0.0, 1.0)).r;
+            flow = smoothstep(0.02, 0.2, wetHere) * step(0.02, wetThere) * mix(0.7, 1.3, fibre);
+            return pull;
+        }
+`;
+
 class BaseWebGLPainter {
     constructor(canvas) {
         this._instanceId = ++_painterInstanceSeq;
@@ -64,6 +124,13 @@ class BaseWebGLPainter {
 
         // drawBrush 每帧复用的顶点位置缓冲，避免频繁分配引发 GC
         this._quadPos = new Float32Array(8);
+
+        // 纸面是否只在显示时铺上：false = 画布纹理本身就是不透明画面（Mixbox）；
+        // true = 画布纹理存直通 RGBA 颜料与覆盖度，透明处即纸面（KM，子类设置）。
+        // 显示、取色、导出都经 _toDisplayPixels / 显示 pass 把纸面铺到下面。
+        this.paperUnder = false;
+        // 显示刷新合并到每帧一次（见 flush）
+        this._flushFrame = 0;
 
         // 湿度相关 uniform 缓存：仅在 setWetness 时重算
         this._wetCache = null;
@@ -210,7 +277,17 @@ class BaseWebGLPainter {
             u_wetBleedMix:        gl.getUniformLocation(this.program, 'u_wetBleedMix'),
             u_wetColdMix:         gl.getUniformLocation(this.program, 'u_wetColdMix'),
             u_wetSmearReach:      gl.getUniformLocation(this.program, 'u_wetSmearReach'),
+            u_drag:               gl.getUniformLocation(this.program, 'u_drag'),
+            u_dragStep:           gl.getUniformLocation(this.program, 'u_dragStep'),
+            u_dragRate:           gl.getUniformLocation(this.program, 'u_dragRate'),
+            u_dragKeep:           gl.getUniformLocation(this.program, 'u_dragKeep'),
+            u_dragWet:            gl.getUniformLocation(this.program, 'u_dragWet'),
+            u_wetFlow:            gl.getUniformLocation(this.program, 'u_wetFlow'),
         };
+        // 涂抹整条走这几个 uniform：引擎着色器漏接时 GL 会静默忽略，涂抹就悄悄变成什么都不做
+        for (const name of ['u_drag', 'u_dragStep', 'u_dragRate', 'u_dragKeep', 'u_dragWet', 'u_wetFlow']) {
+            if (!this.locations[name]) throw new Error(`${this.constructor.name} brush shader lacks ${name}`);
+        }
 
         for (const name of this._getExtraUniformNames()) {
             this.locations[name] = gl.getUniformLocation(this.program, name);
@@ -364,10 +441,13 @@ class BaseWebGLPainter {
             precision mediump float;
             uniform sampler2D u_src;
             uniform vec2 u_resolution;
+            uniform bool u_paperUnder;
             out vec4 outColor;
             void main() {
                 vec2 uv = gl_FragCoord.xy / u_resolution;
-                outColor = texture(u_src, uv);
+                vec4 c = texture(u_src, uv);
+                // 显示 pass：直通颜料按覆盖度铺在白纸上；拷贝 pass 原样搬运
+                outColor = u_paperUnder ? vec4(mix(vec3(1.0), c.rgb, c.a), 1.0) : c;
             }
         `);
         this._blitProgram = this.createProgram(vs, fs);
@@ -375,6 +455,7 @@ class BaseWebGLPainter {
             a_clipPos:    gl.getAttribLocation(this._blitProgram, 'a_clipPos'),
             u_src:        gl.getUniformLocation(this._blitProgram, 'u_src'),
             u_resolution: gl.getUniformLocation(this._blitProgram, 'u_resolution'),
+            u_paperUnder: gl.getUniformLocation(this._blitProgram, 'u_paperUnder'),
         };
 
         this._blitBuffer = gl.createBuffer();
@@ -421,6 +502,8 @@ class BaseWebGLPainter {
      * 同时清零热度图，让新笔从热度 0 开始累积。
      */
     captureSmudgeSnapshot() {
+        // 湿涂抹在这一笔第一次打湿纸面时重置湿图（见 wetpaper.js 的 _wetPaper）
+        this._smudgeStart = true;
         // 新笔触开始，取消定时清零，确保衰减 RAF 在运行
         this._resetHeatmapFade();
         this.startHeatmapFadeOut();
@@ -445,6 +528,58 @@ class BaseWebGLPainter {
     }
 
     /**
+     * 涂抹：沿路径每隔几个像素落一点，每点把身后一步的颜料按比例 rate 带进笔下的颜料里
+     * （引擎着色器的 u_drag 分支）。笔刷经过时一个像素会被 footprint/step 个点扫到，所以一遍
+     * 大约把颜料往前推 footprint × rate，路上遇到的颜色一起混：rate 就是一遍推多远（占笔刷的比例），
+     * 与点距无关。推到更薄的颜料或白纸上时颜料也在约 spread 的距离里变薄，所以每次推都会渐渐消失。
+     * 力度 0..100 同时拉长两者。
+     * 笔尖随拖动方向转，所以有纹理的笔尖每根刷毛走在自己的线上、留下丝痕；圆笔尖抹得均匀。
+     * 湿的（水彩）笔尖既不留丝痕也不推：每点从不同方向（按黄金角转）拉一小段，
+     * 一遍下来笔下的颜色向四周柔和地渗开、相遇处混合，像湿颜料那样；同时把纸打湿（见 _wetPaper）。
+     */
+    smudgeAlongPath(x1, y1, x2, y2, size, strength, brushCanvas, wet = false) {
+        const dx = x2 - x1, dy = y2 - y1;
+        const distance = Math.hypot(dx, dy);
+        if (!distance) return null;
+        const footprint = size * 2;
+        const spacing = Math.max(1, footprint * (wet ? 0.02 : 0.04));
+        const steps = Math.ceil(distance / spacing);
+        const step = { x: dx / steps, y: dy / steps };
+        const travel = Math.hypot(step.x, step.y);
+        const amount = Math.min(Math.max(strength, 0), 100) / 100;
+        const rate = 0.15 + 0.65 * amount;
+        const spread = footprint * (0.2 + 0.6 * amount) * (wet ? 1.5 : 1);
+        const keep = Math.exp(-travel / spread);
+        const angle = Math.atan2(dy, dx);
+        // 原地打转不前进，所以与推不同，每点要按它代表的距离计数，步长多细结果都一样
+        const run = footprint * 0.07;
+        const wetRate = 1 - Math.pow(1 - rate, travel / (footprint * 0.04));
+        let rect = null;
+        try {
+            for (let index = 1; index <= steps; index++) {
+                if (wet) {
+                    const turn = (this._dragTurn = (this._dragTurn || 0) + 1) * 2.399963;
+                    this._drag = { x: Math.cos(turn) * run, y: Math.sin(turn) * run, rate: wetRate, keep: 0.93, wet };
+                } else this._drag = { ...step, rate, keep, wet };
+                const x = x1 + step.x * index, y = y1 + step.y * index;
+                const dirty = this.drawBrush(x, y, footprint,
+                    { r: 0, g: 0, b: 0 }, brushCanvas, true, { x: 0, y: 0 }, 0, false, 1.0, false, 0, 0, angle);
+                if (dirty) rect = rect ? BaseWebGLPainter._unionRect(rect, dirty) : dirty;
+                // 水会渗出笔尖之外，所以湿区比笔刷宽
+                if (wet) this._wetPaper(x, y, footprint * 1.6, brushCanvas);
+            }
+        } finally {
+            this._drag = null;
+        }
+        return rect;
+    }
+
+    static _unionRect(a, b) {
+        const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+        return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
+    }
+
+    /**
      * 绘制笔触（核心方法）
      * 返回脏区矩形 {x, y, w, h}
      */
@@ -452,7 +587,7 @@ class BaseWebGLPainter {
               useFalloff = true,
               smearDir = { x: 0, y: 0 }, smearLen = 0,
               disableSmear = false, smudgeAlpha = 1.0, u_isSmudge = false, smudgeSampleRadius = 0, smudgeAngle = 0,
-              brushRotation = 0, smudgeMix = 0, isWatercolor = false) {
+              brushRotation = 0, smudgeMix = 0, isWatercolor = false, isDripParticle = false) {
         const gl = this.gl;
         const cw = this.canvas.width;
         const ch = this.canvas.height;
@@ -477,6 +612,8 @@ class BaseWebGLPainter {
             // 对齐 km-paint：cap 固定为 _wetHeatCapBase（来自湿度滑条），不再做方向调制。
             // 原方向 bump 逻辑会让转向时 cap 一路冲到 1.0，导致 wetHeatmap 比 km-paint 积累快 ~4×，
             // 表现为湿度持续偏高、扩散柔边覆盖噪点。
+            // 笔触自己的点（不含涂抹 pass 与水滴）才算"同一遍"的走向
+            if (!u_isSmudge && !isDripParticle) this._noteWashTurn(x, y, size);
             if (this._wetHeatCap === undefined) {
                 this._wetHeatCap = this._wetHeatCapBase ?? WET_HEAT_CAP_STEP;
             }
@@ -516,6 +653,15 @@ class BaseWebGLPainter {
         gl.uniform1f(this.locations.u_smudgeSampleRadius, smudgeSampleRadius);
         gl.uniform1f(this.locations.u_smudgeAngle, u_isSmudge ? smudgeAngle : brushRotation);
         gl.uniform1f(this.locations.u_smudgeMix, smudgeMix);
+        const drag = this._drag;
+        gl.uniform1i(this.locations.u_drag, drag ? 1 : 0);
+        gl.uniform1i(this.locations.u_wetFlow, drag?.flow ? 1 : 0);
+        if (drag) {
+            gl.uniform2f(this.locations.u_dragStep, drag.x, drag.y);
+            gl.uniform1f(this.locations.u_dragRate, drag.rate);
+            gl.uniform1f(this.locations.u_dragKeep, drag.keep);
+            gl.uniform1i(this.locations.u_dragWet, drag.wet ? 1 : 0);
+        }
 
         // 涂抹快照纹理固定绑定到 TEXTURE3，供 shader 采样冻结的起始画布
         gl.activeTexture(gl.TEXTURE3);
@@ -583,9 +729,24 @@ class BaseWebGLPainter {
     }
 
     /**
-     * 把离屏 canvas 纹理 blit 到 default framebuffer（屏幕）
+     * 请求把画布显示到屏幕。绘制时每个指针事件、每次湿纸 tick 都会调 flush，
+     * 一帧里常有好几次而只有最后一次被看见，所以合并到下一个动画帧只画一次。
+     * 需要屏幕立即一致的调用方用 flushNow。
      */
     flush() {
+        if (this._flushFrame || this._disposed) return;
+        this._flushFrame = requestAnimationFrame(() => {
+            this._flushFrame = 0;
+            if (!this._disposed && this.gl && !this.gl.isContextLost()) this.flushNow();
+        });
+    }
+
+    /**
+     * 立即把离屏 canvas 纹理 blit 到 default framebuffer（屏幕）
+     */
+    flushNow() {
+        if (this._flushFrame) cancelAnimationFrame(this._flushFrame);
+        this._flushFrame = 0;
         const gl = this.gl;
         const cw = this.canvas.width;
         const ch = this.canvas.height;
@@ -602,6 +763,7 @@ class BaseWebGLPainter {
         gl.bindTexture(gl.TEXTURE_2D, this.textures.canvas);
         gl.uniform1i(this._blitLocations.u_src, 0);
         gl.uniform2f(this._blitLocations.u_resolution, cw, ch);
+        gl.uniform1i(this._blitLocations.u_paperUnder, this.paperUnder ? 1 : 0);
 
         this._disableAllVertexAttribs();
 
@@ -666,6 +828,7 @@ class BaseWebGLPainter {
         this.flush();
     }
 
+    /** 取色：返回画面上看到的颜色（纸面已铺在下面） */
     readPixelByte(x, y) {
         const gl = this.gl;
         const glY = this.canvas.height - 1 - y;
@@ -673,9 +836,24 @@ class BaseWebGLPainter {
         const pixels = new Uint8Array(4);
         gl.readPixels(x, glY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        this._toDisplayPixels(pixels);
         return { r: pixels[0], g: pixels[1], b: pixels[2] };
     }
 
+    /**
+     * 原样像素 → 画面上看到的像素（就地）。paperUnder 时按覆盖度铺白纸并变成不透明；
+     * 否则画布本身就是画面，不变。
+     */
+    _toDisplayPixels(pixels) {
+        return this.paperUnder ? composeOnPaper(pixels) : pixels;
+    }
+
+    /** 读取画面上看到的区域像素（屏幕行序，不透明）：导出、送 PS、换引擎用 */
+    readDisplayRegion(x, y, w, h) {
+        return this._toDisplayPixels(this.readPixelRegion(x, y, w, h));
+    }
+
+    /** 读取画布原样像素（屏幕行序）；paperUnder 时是直通 RGBA 颜料，写回用 writeFromPixels */
     readPixelRegion(x, y, w, h) {
         const gl = this.gl;
         const cw = this.canvas.width;
@@ -710,12 +888,14 @@ class BaseWebGLPainter {
             gl.activeTexture(gl.TEXTURE0 + i);
             gl.bindTexture(gl.TEXTURE_2D, null);
         }
+        // paperUnder：空白画布 = 没有颜料（透明），纸色由显示 pass 提供
+        const fill = this.paperUnder ? [0, 0, 0, 0] : [color.r, color.g, color.b, 1.0];
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffers.canvas);
-        gl.clearColor(color.r, color.g, color.b, 1.0);
+        gl.clearColor(...fill);
         gl.clear(gl.COLOR_BUFFER_BIT);
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffers.temp);
-        gl.clearColor(color.r, color.g, color.b, 1.0);
+        gl.clearColor(...fill);
         gl.clear(gl.COLOR_BUFFER_BIT);
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -901,6 +1081,7 @@ class BaseWebGLPainter {
         gl.bindTexture(gl.TEXTURE_2D, slot.tex);
         gl.uniform1i(this._blitLocations.u_src, 0);
         gl.uniform2f(this._blitLocations.u_resolution, cw, ch);
+        gl.uniform1i(this._blitLocations.u_paperUnder, 0);
 
         this._disableAllVertexAttribs();
         gl.bindBuffer(gl.ARRAY_BUFFER, this._blitBuffer);
@@ -1136,7 +1317,7 @@ class BaseWebGLPainter {
         const buf = frame.cpuPixels.buffer.slice(0); // 拷贝一份给 worker transfer
         try {
             const blob = await this._workerRequest(
-                { type: 'compress', pixels: buf, w, h },
+                { type: 'compress', pixels: buf, w, h, straight: this.paperUnder },
                 [buf]
             );
             // 帧可能已经被丢弃
@@ -1180,7 +1361,7 @@ class BaseWebGLPainter {
         frame._compressing = true;
         const buf = raw.buffer; // 直接 transfer，主线程不再持有
         this._workerRequest(
-            { type: 'compress', pixels: buf, w: cw, h: ch, flipY: true },
+            { type: 'compress', pixels: buf, w: cw, h: ch, flipY: true, straight: this.paperUnder },
             [buf]
         ).then((blob) => {
             if (!this._history.includes(frame)) return;
@@ -1214,6 +1395,7 @@ class BaseWebGLPainter {
             blob: frame.cpuBlob,
             w: frame.cpuBlobW,
             h: frame.cpuBlobH,
+            straight: this.paperUnder,
         });
         this._decompressCachePut(frame.id, pixels);
         return pixels;
@@ -1484,6 +1666,8 @@ class BaseWebGLPainter {
     dispose() {
         if (this._disposed) return;
         this._disposed = true;
+        if (this._flushFrame) cancelAnimationFrame(this._flushFrame);
+        this._flushFrame = 0;
 
         const gl = this.gl;
         if (!gl) return;
@@ -1647,8 +1831,8 @@ class BaseWebGLPainter {
         const cw = this.canvas.width;
         const ch = this.canvas.height;
 
-        // 从离屏 framebuffer 读回并转成屏幕行序，不碰 default framebuffer。
-        const flipped = this._readPixelsForStorage(this.framebuffers.canvas, cw, ch);
+        // 从离屏 framebuffer 读回并转成屏幕行序，不碰 default framebuffer；导出的是看到的画面。
+        const flipped = this._toDisplayPixels(this._readPixelsForStorage(this.framebuffers.canvas, cw, ch));
 
         // 用离屏 2D canvas 生成 dataURL，不触碰 WebGL canvas
         const offscreen = document.createElement('canvas');
@@ -1659,6 +1843,78 @@ class BaseWebGLPainter {
     }
 
     /**
+     * 当前画布要保存的内容：{ kind: 'snapshot', data: WebP dataURL } 或
+     * { kind: 'project', data: 项目对象 }（paperUnder：直通颜料要无损保存，见 canvas-project.js）。
+     * 编码在 history worker 里做，不占主线程。
+     */
+    async exportCanvasState() {
+        if (!this.paperUnder) return { kind: 'snapshot', data: await this.toDataURLAsync('image/webp', 1.0) };
+        const { width, height } = this.canvas;
+        const pixels = this.readPixelRegion(0, 0, width, height);
+        const png = CanvasProject.blankPixels(pixels) ? null : await this._encodeStraightPNG(pixels, width, height);
+        return { kind: 'project', data: CanvasProject.single(width, height, png) };
+    }
+
+    /** 同步版（页面关闭时不能等 worker） */
+    exportCanvasStateSync() {
+        if (!this.paperUnder) return { kind: 'snapshot', data: this.toDataURL('image/webp', 1.0) };
+        const { width, height } = this.canvas;
+        const pixels = this.readPixelRegion(0, 0, width, height);
+        const png = CanvasProject.blankPixels(pixels) ? null : CanvasProject.encodeLayerSync(pixels, width, height);
+        return { kind: 'project', data: CanvasProject.single(width, height, png) };
+    }
+
+    /** 直通 RGBA → 项目用的打包 PNG（worker 编码；worker 坏了在主线程编，并大声警告：结果一样只是慢） */
+    async _encodeStraightPNG(pixels, width, height) {
+        let blob;
+        try {
+            const buf = pixels.buffer.slice(pixels.byteOffset, pixels.byteOffset + pixels.byteLength);
+            blob = await this._workerRequest(
+                { type: 'compress', pixels: buf, w: width, h: height, straight: true, format: 'image/png' }, [buf]);
+        } catch (error) {
+            console.warn('BaseWebGLPainter: 画布编码 worker 失败，改在主线程编码', error);
+            return CanvasProject.encodeLayerSync(pixels, width, height);
+        }
+        return await new Promise((resolve, reject) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(fr.result);
+            fr.onerror = () => reject(fr.error);
+            fr.readAsDataURL(blob);
+        });
+    }
+
+    /**
+     * 把保存的画布写进本画布（exportCanvasState 的反向）。格式不对或解不开直接抛错。
+     * 快照是不透明画面；项目在不透明画布（Mixbox）上铺到纸面上显示。
+     * 只接受单层项目（本应用只有一张画布；多层的 .cfs 来自肥鱼画室）。
+     * canApply：解码完、写入前调用，返回 false 就不写（恢复期间画布已变化）。
+     * @returns {Promise<boolean>} 是否已写入
+     */
+    async importCanvasState(saved, canApply = () => true) {
+        const { width, height } = this.canvas;
+        let pixels;
+        if (saved.kind === 'snapshot') {
+            pixels = await CanvasProject.readImage(saved.data, width, height);
+        } else if (saved.kind === 'project') {
+            const { layers } = await CanvasProject.decode(saved.data, width, height);
+            if (layers.length !== 1) throw new Error('Layered projects are not supported: ' + layers.length + ' layers');
+            const [layer] = layers;
+            pixels = layer.pixels ? new Uint8ClampedArray(layer.pixels) : new Uint8ClampedArray(width * height * 4);
+            if (!layer.visible || layer.opacity < 1) {
+                const k = layer.visible ? layer.opacity : 0;
+                for (let i = 3; i < pixels.length; i += 4) pixels[i] = Math.round(pixels[i] * k);
+            }
+            // 不透明画布：先把颜料铺到纸上
+            if (!this.paperUnder) composeOnPaper(pixels);
+        } else {
+            throw new Error('Unknown canvas state: ' + saved.kind);
+        }
+        if (!canApply()) return false;
+        this.writeFromPixels(pixels, width, height);
+        return true;
+    }
+
+    /**
      * Async export: WebP at quality 1 reuses the history worker for encoding preparation.
      * Other formats and worker failures use the original main-thread canvas fallback.
      */
@@ -1666,7 +1922,7 @@ class BaseWebGLPainter {
         const cw = this.canvas.width;
         const ch = this.canvas.height;
 
-        const flipped = this._readPixelsForStorage(this.framebuffers.canvas, cw, ch);
+        const flipped = this._toDisplayPixels(this._readPixelsForStorage(this.framebuffers.canvas, cw, ch));
 
         // convertToBlob can perform synchronous preparation before returning its Promise.
         let blob;

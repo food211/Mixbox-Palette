@@ -1,5 +1,34 @@
 # 更新日志 / Changelog
 
+== V1.7.0 ==
+[ZH]
+### 新功能
+- **涂抹重做** — 涂抹会把颜料顺着拖动方向推开并混色，推到白纸上渐渐变淡；有纹理的笔刷会留下丝痕
+- **水彩笔头涂抹** — 涂抹时选水彩笔，颜色会向四周柔和晕开，抬笔后还会继续渗一会儿，不加新颜色
+
+### 优化
+- **水彩来回叠色** — 用水彩笔在一笔里来回涂，回涂处会像新的一遍那样叠上颜色，深色也能盖住浅色
+- **KM 调色板混色更干净** — 颜料叠在白纸上，薄涂和混色不再被纸色冲淡
+- **从 PS 导入的画面可以撤销** — 导入的图按透明度叠到画布上，并能撤销
+- **绘画更流畅** — 进一步减少绘画和自动保存时的卡顿
+
+### 修复
+- 上次保存的画面无法恢复时会给出提示
+
+[EN]
+### New Features
+- **Redesigned smudge** — Smudging pushes paint along the drag and mixes it; pushed onto bare paper it fades out, and textured brushes leave streaks
+- **Watercolor smudge** — Smudge with the watercolor brush and colors bleed softly in every direction, keep spreading for a moment after you lift the pen, and add no new color
+
+### Improvements
+- **Layering watercolor back and forth** — Going back over a watercolor stroke within the same stroke lays a fresh pass, so dark colors can cover light ones
+- **Cleaner mixing in KM Palette** — Paint sits on white paper, so thin washes and mixes are no longer washed out by the paper color
+- **Undo for images imported from PS** — Imported images are laid over the canvas by their transparency and can be undone
+- **Smoother painting** — Fewer stalls while painting and autosaving
+
+### Bug Fixes
+- A message now appears when the last saved painting cannot be restored
+
 == V1.6.1 ==
 [ZH]
 ### 新功能

@@ -49,11 +49,31 @@ class MixboxWebGLPainter extends BaseWebGLPainter {
         uniform float u_wetBleedMix;
         uniform float u_wetColdMix;
         uniform float u_wetSmearReach;
+        ${DRAG_GLSL}
 
         const float maxHotWeight = 0.25;
         const float depositWidth = 0.2;
 
         ${mixbox.glsl()}
+
+        // This canvas is opaque, paper included. The smudge works on paint over paper, as
+        // on the KM canvas: a colour splits into a pigment (rgb) and how much of the white
+        // paper it covers (a). Bare paper is then no paint at all rather than white paint,
+        // so paint dragged out over it thins like a glaze instead of turning milky.
+        // A colour whose deepest channel reaches FULL_PAINT is paint covering the paper
+        // whole, its pigment the colour itself: two such paints mix exactly as Mixbox mixes
+        // them and nothing is lost however many dabs pass. Only paler colours are a glaze,
+        // of a pigment that deep. Splitting every colour into its purest pigment instead
+        // shifts the hue a little on each dab, and a drag runs a hundred.
+        const float FULL_PAINT = 0.5;
+        vec4 offPaper(vec3 colour) {
+            vec3 dark = 1.0 - colour;
+            float cover = min(max(max(dark.r, dark.g), dark.b) / FULL_PAINT, 1.0);
+            return cover > 0.0001 ? vec4(1.0 - dark / cover, cover) : vec4(1.0, 1.0, 1.0, 0.0);
+        }
+        vec3 onPaper(vec4 paint) {
+            return 1.0 - (1.0 - paint.rgb) * paint.a;
+        }
 
         // 13点环形采样，从实时画布采样（搅动效果）
         // 颜色与白色的距离（0=纯白，1=最远离白色）
@@ -116,7 +136,7 @@ class MixboxWebGLPainter extends BaseWebGLPainter {
                 ? step(0.5, brushSample.a)
                 : brushSample.a;
 
-            if (brushAlpha < 0.01) discard;
+            if (brushAlpha < 0.01 && !u_wetFlow) discard;
 
             vec2 canvasUV = v_canvasCoord / u_resolution;
             canvasUV.y = 1.0 - canvasUV.y;
@@ -128,6 +148,49 @@ class MixboxWebGLPainter extends BaseWebGLPainter {
                 : 1.0;
 
             float aBrush = radialFalloff * brushAlpha;
+            if (u_drag) {
+                // Smudge drags paint as on the KM canvas: each dab takes the colour one
+                // step behind it and mixes it into what lies under the brush, so dragging
+                // out of a stroke carries the stroke along and dragging paper in thins it.
+                vec2 pull = u_dragStep;
+                float flow = 1.0;
+                vec4 here = offPaper(canvasColor.rgb);
+                if (u_wetFlow) {
+                    pull = wetFlowPull(pull, here.a, flow);
+                    if (flow <= 0.0) discard;
+                }
+                vec2 sourceUV = (v_canvasCoord - pull) / u_resolution;
+                sourceUV.y = 1.0 - sourceUV.y;
+                vec4 carried = sourceUV == clamp(sourceUV, 0.0, 1.0)
+                    ? offPaper(texture(u_canvasTexture, sourceUV).rgb) : here;
+                // Paint pushed into thinner paint or bare paper spreads thin as it goes,
+                // so a push fades out instead of running on. Wet paint thins by the hop
+                // instead, settling into a halo that pales outwards.
+                if (carried.a > here.a) carried.a = u_dragWet
+                    ? max(here.a, carried.a * u_dragKeep)
+                    : here.a + (carried.a - here.a) * u_dragKeep;
+                // A clean brush pushes with its whole face, easing off only near the rim;
+                // the tip texture decides where bristles touch. A wet tip has no dry
+                // bristles to streak with.
+                float face = 1.0 - smoothstep(0.6, 1.0, distToCenter / max(u_brushRadius, 0.0001));
+                float touch = u_dragWet ? 1.0 : brushAlpha;
+                float k = clamp((u_wetFlow ? flow : touch * face) * u_dragRate, 0.0, 1.0);
+                // Water carries a little paint out of thick paint into wet paper, but the
+                // thinner paint or paper beside thick paint barely washes it out.
+                float thin = u_dragWet && carried.a < here.a ? k * 0.12 : k;
+                float alpha = mix(here.a, carried.a, thin);
+                // Each paint mixes in proportion to how much of it there is.
+                float incoming = k * carried.a;
+                float share = incoming / max(incoming + (1.0 - k) * here.a, 0.0001);
+                // A drag runs a hundred dabs over the same pixels: near-equal colours mix
+                // plainly so rounding in the pigment mix cannot creep, distinct ones mix as paint.
+                vec3 pigment = mix(here.rgb, carried.rgb, share);
+                float distinct = smoothstep(0.02, 0.08, distance(here.rgb, carried.rgb));
+                if (distinct > 0.0 && share > 0.0001 && share < 0.9999)
+                    pigment = mix(pigment, mixbox_lerp(here.rgb, carried.rgb, share), distinct);
+                outColor = vec4(onPaper(vec4(pigment, alpha)), 1.0);
+                return;
+            }
 
             // 涂抹模式：从画布采样混色，替代 JS 传入的固定颜色
             vec3 activeColor = (u_isSmudge > 0.5)

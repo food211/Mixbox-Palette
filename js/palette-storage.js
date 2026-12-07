@@ -5,6 +5,8 @@
 class PaletteStorage {
     constructor(key = 'mixbox_canvas_v1', paletteKey = 'mixbox_palette_preset', brushKey = 'mixbox_brush_settings', historyKey = 'mixbox_history', settingsKey = 'mixbox_app_settings') {
         this.key = key;
+        // KM 画布（直通颜料、可含图层）的项目存档
+        this.projectKey = 'mixbox_layers_v1';
         this.paletteKey = paletteKey;
         this.brushKey = brushKey;
         this.historyKey = historyKey;
@@ -35,6 +37,45 @@ class PaletteStorage {
             console.error('保存失败:', e);
             return false;
         }
+    }
+
+    /**
+     * 保存画布状态（painter.exportCanvasState 的结果）。快照与项目只留一份：
+     * 写入新的成功后才删另一份，写入失败（配额等）返回 false、旧的保持不动。
+     */
+    saveCanvasState(state) {
+        const [keep, drop, value] = state.kind === 'project'
+            ? [this.projectKey, this.key, JSON.stringify(state.data)]
+            : [this.key, this.projectKey, state.data];
+        if (state.kind !== 'project' && state.kind !== 'snapshot') throw new Error('Unknown canvas state: ' + state.kind);
+        try {
+            localStorage.setItem(keep, value);
+        } catch (e) {
+            console.error('画布保存失败:', e);
+            return false;
+        }
+        localStorage.removeItem(drop);
+        console.log('💾 画布已自动保存');
+        return true;
+    }
+
+    /**
+     * 读取保存的画布状态，没有返回 null。两份都在（上次保存在删旧份前中断）时，
+     * 按 prefer 取当前引擎自己的格式——中断的那次保存就是它写的。
+     * @param {'project'|'snapshot'} prefer
+     */
+    loadCanvasState(prefer) {
+        let project = null, snapshot = null;
+        try {
+            const raw = localStorage.getItem(this.projectKey);
+            if (raw) project = { kind: 'project', data: JSON.parse(raw) };
+        } catch (e) {
+            console.error('画布项目读取失败:', e);
+        }
+        snapshot = this.load();
+        if (snapshot) snapshot = { kind: 'snapshot', data: snapshot };
+        if (project && snapshot) return prefer === 'project' ? project : snapshot;
+        return project || snapshot;
     }
 
     /**

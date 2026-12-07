@@ -569,7 +569,7 @@ function _initWetColorProgram() {
             float anyEffect = max(depositAmt, diluteAmt);
             if (anyEffect < 0.001) discard;
 
-            outColor = vec4(outRGB, 1.0);
+            if (canvas.a <= 0.0) discard; outColor = vec4(outRGB, canvas.a);
         }
     `);
 
@@ -862,9 +862,9 @@ function _initWetBleedProgram() {
             //   gradXxx ── 原版"单向梯度吸"（边缘斜坡 dh 大 → 朝中心吸色 → 轮廓扩散质感）
             //   flatXxx ── 新增"双向平滑"（实心区不分方向加权平均 → 笔内圆点互相融合，
             //              缝隙靠时间逐帧渗透填补；同时把笔头扫过的旧像素卷进来）
-            vec3 gradColor = vec3(0.0);
+            vec4 gradColor = vec4(0.0);
             float gradWeight = 0.0;
-            vec3 flatColor = vec3(0.0);
+            vec4 flatColor = vec4(0.0);
             float flatWeight = 0.0;
             float neighborDepositSum = 0.0;
 
@@ -878,7 +878,7 @@ function _initWetBleedProgram() {
                 vec2 sampleUV = v_uv + (dirs[i] * effectiveRadius + perDirJitter) * px;
 
                 float nDeposit = texture(u_deposit, sampleUV).r;
-                vec3 nColor = texture(u_canvas, sampleUV).rgb;
+                vec4 nColor = texture(u_canvas, sampleUV); nColor.rgb *= nColor.a;
 
                 // 路 1：原版梯度吸——只往 deposit 高方向吸，权重 = dh
                 float dh = nDeposit - myDeposit;
@@ -894,14 +894,14 @@ function _initWetBleedProgram() {
                 neighborDepositSum += nDeposit;
             }
 
-            vec3 outRGB = myColor.rgb;
+            vec4 outPigment = vec4(myColor.rgb * myColor.a, myColor.a);
 
             // ── 路 1：原版梯度吸（轮廓扩散） ──
             float resist = 1.0 - smoothstep(0.3, 0.8, myDeposit);
             if (gradWeight > 0.001) {
-                vec3 gradAvg = gradColor / gradWeight;
+                vec4 gradAvg = gradColor / gradWeight;
                 float gradAmt = u_strength * gradWeight * absorbJitter * wetGate * resist;
-                outRGB = mix(outRGB, gradAvg, clamp(gradAmt, 0.0, 1.0));
+                outPigment = mix(outPigment, gradAvg, clamp(gradAmt, 0.0, 1.0));
             }
 
             // ── 路 2：双向平滑（笔内圆点融合 + 笔内白缝填补） ──
@@ -920,8 +920,8 @@ function _initWetBleedProgram() {
             float interiorGate = interiorRaw * wetnessFlow;
             float flatAmt = u_strength * 1.5 * absorbJitter * wetGate * interiorGate;
             if (flatWeight > 0.001 && flatAmt > 0.001) {
-                vec3 flatAvg = flatColor / flatWeight;
-                outRGB = mix(outRGB, flatAvg, clamp(flatAmt, 0.0, 1.0));
+                vec4 flatAvg = flatColor / flatWeight;
+                outPigment = mix(outPigment, flatAvg, clamp(flatAmt, 0.0, 1.0));
             }
 
             // 两路都没起作用 = 退回原色
@@ -930,7 +930,7 @@ function _initWetBleedProgram() {
                 return;
             }
 
-            outColor = vec4(outRGB, myColor.a);
+            outColor = vec4(outPigment.rgb / max(outPigment.a, 0.0001), outPigment.a);
         }
     `);
 
@@ -970,6 +970,7 @@ function _initWetBleedProgram() {
  * 先画的像素经过更多帧扩散 → 渗得远；后画的 → 只渗一点。
  */
 function _applyWetBleed() {
+    if (this._wetSmudge) return this._applyWetSmudgeFlow();
     if (!this._wetBleedProgram) return;
 
     const gl = this.gl;
@@ -1096,9 +1097,9 @@ function _initDripBleedProgram() {
             dirs[7] = vec2(-0.707, -0.707);
 
             // 双路：grad（边缘梯度吸——轮廓扩散） + flat（实心区双向平滑——内部融合）
-            vec3 gradColor = vec3(0.0);
+            vec4 gradColor = vec4(0.0);
             float gradWeight = 0.0;
-            vec3 flatColor = vec3(0.0);
+            vec4 flatColor = vec4(0.0);
             float flatWeight = 0.0;
             float neighborMaskSum = 0.0;
 
@@ -1112,7 +1113,7 @@ function _initDripBleedProgram() {
                 vec2 sampleUV = v_uv + (dirs[i] * effectiveRadius + perDirJitter) * px;
 
                 float n = texture(u_dripMask, sampleUV).g;
-                vec3 nColor = texture(u_canvas, sampleUV).rgb;
+                vec4 nColor = texture(u_canvas, sampleUV); nColor.rgb *= nColor.a;
 
                 // 路 1：梯度吸（轮廓扩散，只往湿区中心方向吸）
                 float dh = n - my;
@@ -1128,17 +1129,17 @@ function _initDripBleedProgram() {
                 neighborMaskSum += n;
             }
 
-            vec3 outRGB = myColor.rgb;
+            vec4 outPigment = vec4(myColor.rgb * myColor.a, myColor.a);
 
             // 路 1：梯度吸 —— 高 my 处自带 resist 抑制，避免实心中心被反复抹白
             float resist = 1.0 - smoothstep(0.3, 0.8, my);
             if (gradWeight > 0.001) {
-                vec3 gradAvg = gradColor / gradWeight;
+                vec4 gradAvg = gradColor / gradWeight;
                 // gateScale 上限再降到 0.03 —— 水滴 G 通道整体热度远低于主笔触 R，
                 // 让 my≈0.005~0.03 的小热区也能拿到满 gateScale，噪声扰动充分显现
                 float gateScale = smoothstep(u_gateMin, 0.03, my);
                 float gradAmt = u_strength * gradWeight * absorbJitter * gateScale * resist;
-                outRGB = mix(outRGB, gradAvg, clamp(gradAmt, 0.0, 1.0));
+                outPigment = mix(outPigment, gradAvg, clamp(gradAmt, 0.0, 1.0));
             }
 
             // 路 2：双向平滑 —— 实心区融合
@@ -1149,11 +1150,11 @@ function _initDripBleedProgram() {
             float interiorGate = max(neighborGate, selfGate);
             float flatAmt = u_strength * 1.5 * absorbJitter * interiorGate;
             if (flatWeight > 0.001 && flatAmt > 0.001) {
-                vec3 flatAvg = flatColor / flatWeight;
-                outRGB = mix(outRGB, flatAvg, clamp(flatAmt, 0.0, 1.0));
+                vec4 flatAvg = flatColor / flatWeight;
+                outPigment = mix(outPigment, flatAvg, clamp(flatAmt, 0.0, 1.0));
             }
 
-            outColor = vec4(outRGB, myColor.a);
+            outColor = vec4(outPigment.rgb / max(outPigment.a, 0.0001), outPigment.a);
         }
     `);
 
@@ -1283,6 +1284,7 @@ function _stopWetPaperRaf() {
  * 两张图都是水彩独立资源，与 smudgeHeatmap 分离，互不影响。
  */
 function clearWetHeatmap() {
+    this._wash = null;
     const gl = this.gl;
     gl.clearColor(0, 0, 0, 1);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffers.wetHeatmap);
@@ -1294,6 +1296,73 @@ function clearWetHeatmap() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffers.wetMaskHeatTemp);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    // 水彩笔落笔时清湿图，但沉积图留给它自己抬笔时的 pass；湿涂抹没有那个 pass，
+    // 所以它留下的沉积图在下一笔开始前在这里清掉。
+    if (this._wetSmudge) {
+        this._wetSmudge = false;
+        this.clearDepositHeatmap();
+    }
+}
+
+/**
+ * 湿涂抹像水彩笔那样打湿纸面，之后几帧里已有的颜料顺着湿处渗开（_applyWetSmudgeFlow）。
+ * 它不加颜色：_wetIsDrawing 保持关闭（这个开关管着上笔刷颜色的 pass），抬笔时也不做颜色沉积。
+ */
+function _wetPaper(x, y, size, brushCanvas) {
+    if (this._smudgeStart) {
+        this._smudgeStart = false;
+        this.clearWetHeatmap();
+        this.clearDepositHeatmap();
+        this._wetHeatFrames = 0;
+        this._wetHeatCap = undefined;
+        this._wetPaperActive = true;
+        this._wetIsDrawing = false;
+        // 渗开 pass 只在设了湿颜色时运行，它并不读这个颜色
+        this._wetColor = this._wetColor || { r: 0, g: 0, b: 0 };
+        this._wetSmudge = true;
+        this.startHeatmapFadeOut();
+    }
+    if (this._wetHeatCap === undefined) this._wetHeatCap = this._wetHeatCapBase ?? WET_HEAT_CAP_STEP;
+    this.updateWetHeatmap(x, y, size, brushCanvas, true);
+}
+
+/**
+ * 画家每帧的渗开 pass 只是把水彩笔的散点抹匀；真正让水彩笔颜色扩散的，是它不断往湿区里上的颜色。
+ * 涂抹不上颜色，所以在它的水变干之前改由已有颜料流动：每帧对全画布跑一遍画笔着色器的涂抹分支
+ * （u_wetFlow），湿图说哪里湿就在哪里移动并按引擎的方式混合颜料。湿图本身、它的扩散和变干仍归画家。
+ */
+function _applyWetSmudgeFlow() {
+    if (!this.lastBrushCanvas) return;
+    const turn = (this._dragTurn = (this._dragTurn || 0) + 1) * 2.399963;
+    const reach = 6 * (this._wetSizeScale ?? 1);
+    const { width, height } = this.canvas;
+    this._drag = { x: Math.cos(turn) * reach, y: Math.sin(turn) * reach, rate: 0.6, keep: 0.9, wet: true, flow: true };
+    try {
+        this.drawBrush(width / 2, height / 2, 2 * Math.max(width, height), { r: 0, g: 0, b: 0 }, this.lastBrushCanvas, true);
+    } finally {
+        this._drag = null;
+    }
+}
+
+/**
+ * 水彩笔在本笔已打湿的地方少上颜料，让一遍颜色均匀。但在这个打折的比例下，深色盖浅色
+ * 每个点推进不到百分之一，来回刷深色会"刷不动"，而抬笔（湿图变干）再画却正常。
+ * 一笔里调头往回刷就是在纸上新的一遍：在调头处把湿图减掉一截，让它像新的一笔那样上色。
+ * 一直往同一方向画不受影响；手抖造成的一两像素回退不算调头。
+ */
+function _noteWashTurn(x, y, size) {
+    const wash = this._wash;
+    if (!wash) { this._wash = { x, y, hx: 0, hy: 0, run: 0, back: 0 }; return; }
+    const dx = x - wash.x, dy = y - wash.y, moved = Math.hypot(dx, dy);
+    if (!moved) return;
+    wash.x = x; wash.y = y;
+    if (!wash.hx && !wash.hy) { wash.hx = dx / moved; wash.hy = dy / moved; wash.run = moved; return; }
+    if ((dx * wash.hx + dy * wash.hy) / moved > -0.5) { wash.run += moved; wash.back = 0; return; }
+    // 真的调头会走出一段并继续走下去
+    wash.back += moved;
+    if (wash.run < size * 0.5 || wash.back < size * 0.2) return;
+    this._decayWetHeatmap((this._wetHeatCap ?? WET_HEAT_CAP_STEP) * 0.8);
+    Object.assign(wash, { hx: dx / moved, hy: dy / moved, run: wash.back, back: 0 });
 }
 
 // ─── 调试可视化 ───────────────────────────────────────────────────────────────
@@ -1530,6 +1599,7 @@ function _decayWetMaskHeatmap(decay = 0.04) {
 // ─── 挂载 ─────────────────────────────────────────────────────────────────────
 
 Object.assign(BaseWebGLPainter.prototype, {
+    _noteWashTurn,
     _initWetPaperProgram,
     _stepWetPaper,
     _initWetSpreadProgram,
@@ -1546,6 +1616,8 @@ Object.assign(BaseWebGLPainter.prototype, {
     _applyDepositColorPass,
     _initWetBleedProgram,
     _applyWetBleed,
+    _wetPaper,
+    _applyWetSmudgeFlow,
     _initDripBleedProgram,
     _applyDripBleed,
     setWetPaperActive,

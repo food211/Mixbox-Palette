@@ -153,7 +153,6 @@ const _brushSizeAccessor = {
     set watercolorWetness(v) { toolStates.watercolor.wetness = v; },
 };
 Object.defineProperties(globalThis, Object.getOwnPropertyDescriptors(_brushSizeAccessor));
-let _smudgeAngle = 0;  // 涂抹喷溅纹理旋转角，每步随机
 
 // 历史记录 - 由 painter 的 GPU 纹理池管理，此处不再持有数据
 
@@ -200,8 +199,8 @@ async function switchEngine(engine) {
     // 切引擎前把脏画布落盘，避免丢最近几笔
     await flushCanvasSave();
     const oldMixStrength = painter ? painter.getMixStrength() : 0.3;
-    // 切换前从当前 GPU 帧读一次像素，用于迁移画布内容
-    const oldPixels = painter ? painter.readPixelRegion(0, 0, mixCanvas.width, mixCanvas.height) : null;
+    // 切换前读一次看到的画面（纸面已铺上），用于迁移画布内容
+    const oldPixels = painter ? painter.readDisplayRegion(0, 0, mixCanvas.width, mixCanvas.height) : null;
 
     // 旧 painter 的历史池随实例一起废弃
     let newPainter;
@@ -238,6 +237,9 @@ async function switchEngine(engine) {
     }
     // 以迁移后的画布为起点建立新历史
     saveState();
+    // 两个引擎的存档格式不同（快照 / 项目），立即用新格式落盘，避免刷新后读到另一种格式
+    _canvasDirty = true;
+    await flushCanvasSave();
 
     // 更新按钮文字
     const engineBtn = document.getElementById('engineBtn');
@@ -410,35 +412,10 @@ async function initCanvas() {
         _bindDebugShortcuts(painter);
         currentEngine = savedEngine;
 
-        const savedDataURL = paletteStorage.load();
-        // 先让画布可用（清空），快照异步恢复避免阻塞首屏
+        // 先让画布可用（清空），存档异步恢复避免阻塞首屏
         painter.clear(CANVAS_BG);
         saveState();
-        if (savedDataURL) {
-            // 捕获 painter 引用：恢复期间若切换引擎，则放弃写入到新 painter
-            const targetPainter = painter;
-            const baseHistoryLen = painter.getHistoryLength();
-            const img = new Image();
-            img.onload = () => {
-                // 若用户已经画了新笔画或切换了引擎，放弃恢复以免覆盖
-                if (painter !== targetPainter) return;
-                if (painter.getHistoryLength() > baseHistoryLen) {
-                    console.log('ℹ️ 用户已开始绘制，跳过快照恢复');
-                    return;
-                }
-                const tmpCanvas = document.createElement('canvas');
-                tmpCanvas.width = mixCanvas.width;
-                tmpCanvas.height = mixCanvas.height;
-                const tmpCtx = tmpCanvas.getContext('2d');
-                tmpCtx.drawImage(img, 0, 0);
-                const imageData = tmpCtx.getImageData(0, 0, mixCanvas.width, mixCanvas.height);
-                painter.writeFromPixels(imageData.data, mixCanvas.width, mixCanvas.height);
-                saveState();
-                console.log('✅ 画布内容已从快照恢复');
-            };
-            img.onerror = () => console.warn('画布快照解码失败，已使用空白画布');
-            img.src = savedDataURL;
-        }
+        restoreSavedCanvas(painter);
 
         painter.setWetness(toolStates.watercolor.wetness / 100);
         painter.setWetPaperActive(getCurrentMode() === 'watercolor');
@@ -451,6 +428,34 @@ async function initCanvas() {
         console.error('初始化混色引擎失败:', error);
         alert('无法初始化绘图引擎，请检查浏览器兼容性。错误: ' + error.message);
     }
+}
+
+/**
+ * 把上次保存的画布写回 targetPainter（异步，不阻塞首屏）。
+ * 恢复期间换了引擎或用户已经开始画，就放弃，免得覆盖新内容。
+ */
+async function restoreSavedCanvas(targetPainter) {
+    const saved = paletteStorage.loadCanvasState(targetPainter.paperUnder ? 'project' : 'snapshot');
+    if (!saved) return;
+    const baseHistoryLen = targetPainter.getHistoryLength();
+    // 解码是异步的：写入前再确认画布没被换掉、用户也还没开始画
+    const untouched = () => painter === targetPainter && painter.getHistoryLength() <= baseHistoryLen;
+    let applied;
+    try {
+        applied = await targetPainter.importCanvasState(saved, untouched);
+    } catch (error) {
+        console.error('画布存档恢复失败:', error);
+        showAlert(t('canvasRestoreFailed'));
+        return;
+    }
+    if (!applied) {
+        console.log('ℹ️ 恢复期间画布已变化，放弃存档恢复');
+        return;
+    }
+    // 以恢复后的画布作为历史起点（否则撤销会回到恢复前的空白）
+    painter.clearHistory();
+    saveState();
+    console.log('✅ 画布内容已从存档恢复');
 }
 
 /**
@@ -1424,7 +1429,7 @@ function bindEvents() {
                 const endY = lastY + (stepY - lastY) * reachedRatio;
 
                 addStrokePoint(endX, endY);
-                smudgeAlongPath(lastX, lastY, endX, endY, pressure);
+                smudgeAlongPath(lastX, lastY, endX, endY);
                 lastX = endX;
                 lastY = endY;
                 _tipX = endX;
@@ -2302,7 +2307,7 @@ function extractAndSendPixels(sx, sy, sw, sh) {
         return;
     }
 
-    const data = painter.readPixelRegion(sx, sy, sw, sh);
+    const data = painter.readDisplayRegion(sx, sy, sw, sh);
 
     // 白色边缘平滑过渡：用与白色的欧氏距离决定透明度，各颜色通道表现一致
     const DIST_THRESHOLD = 60; // 距离低于此值开始渐变透明
@@ -2391,7 +2396,6 @@ function beginStroke(type, color = null, startX = 0, startY = 0, pressure = 1.0)
     currentStrokeBrushCanvas = brushManager.createBrushTexture(canvasSize, currentBrush);
 
     if (type === 'smudge') {
-        _smudgeAngle = 0;
         // 只记录起始坐标，用于距离衰减计算
         smudgeSnapshotCache = { startX, startY };
         currentStroke.canvasSnapshot = smudgeSnapshotCache;
@@ -2450,7 +2454,7 @@ function addStrokePoint(x, y, extra = {}) {
 function endStroke() {
     if (currentStroke && currentStroke.points.length > 0) {
         if (painter) painter.startHeatmapFadeOut();
-        if (painter && currentBrush.type === 'watercolor') {
+        if (painter && currentBrush.type === 'watercolor' && currentStroke.type !== 'smudge') {
             painter._wetIsDrawing = false;
             painter._applyDepositColor(); // 内部 RAF 渐进，末帧自动 flush + clearDepositHeatmap
         }
@@ -2552,9 +2556,9 @@ async function _doSave() {
     _saveInFlight = true;
     _lastSavedAt = performance.now();
     try {
-        const dataURL = await painter.toDataURLAsync('image/webp', 1.0);
-        // save() 将配额/权限错误转成 false；保持脏状态，允许下次重试。
-        if (!paletteStorage.save(dataURL)) _canvasDirty = true;
+        const state = await painter.exportCanvasState();
+        // saveCanvasState() 将配额/权限错误转成 false；保持脏状态，允许下次重试。
+        if (!paletteStorage.saveCanvasState(state)) _canvasDirty = true;
     } catch (e) {
         console.warn('自动保存失败', e);
         _canvasDirty = true; // 失败重新标脏，下个窗口再试
@@ -2587,7 +2591,7 @@ window.addEventListener('beforeunload', () => {
     // 编码完成前脏标记已清除，但异步保存可能在卸载时被中断。
     if ((!_canvasDirty && !_saveInFlight) || !painter) return;
     try {
-        paletteStorage.save(painter.toDataURL('image/webp', 1.0));
+        paletteStorage.saveCanvasState(painter.exportCanvasStateSync());
     } catch (_) {}
 });
 
@@ -2720,74 +2724,13 @@ function drawBrush(x, y, color, prevX = x, prevY = y, pressure = 1.0) {
 /**
  * 涂抹工具：沿着路径涂抹
  */
-function smudgeAlongPath(x1, y1, x2, y2, pressure = 1.0) {
+function smudgeAlongPath(x1, y1, x2, y2) {
     if (!painter) return;
-
-    const distance = Math.sqrt(Math.pow(x2 - x1, 2) + Math.pow(y2 - y1, 2));
-    const smudgeBaseSpacing = currentBrush.type === 'dry'
-        ? brushSize * 0.15
-        : currentBrush.type === 'splatter'
-        ? brushSize * 0.3
-        : brushSize * 0.25;
-    const smudgeStep = Math.max(1, brushSize * 0.05, smudgeBaseSpacing * smudgeSpacingRatio);
-    const steps = Math.max(1, Math.floor(distance / smudgeStep));
-
-    let unionRect = null;
-    for (let i = 0; i <= steps; i++) {
-        const ratio = i / steps;
-        const x = x1 + (x2 - x1) * ratio;
-        const y = y1 + (y2 - y1) * ratio;
-        const r = smudgeAtPoint(x, y, x2 - x1, y2 - y1, pressure);
-        if (r) {
-            unionRect = unionRect ? unionDirtyRect(unionRect, r) : r;
-        }
-    }
-}
-
-/**
- * 在指定点执行涂抹：复用笔刷 smear 逻辑，把移动方向后方的颜色带到当前位置。
- * density=0（baseMixStrength=0）→ 纯 smear，不混入新颜料，不会反复混浊。
- *
- * 涂抹工具不响应压感（size/strength 固定按用户滑条设置），避免 Pencil 压力抖动导致
- * 画笔粗细/力度忽大忽小，影响涂抹连贯性。
- */
-function smudgeAtPoint(x, y, dx, dy, pressure = 1.0) {
-    if (!painter) return;
-
-    const len = Math.sqrt(dx * dx + dy * dy);
-    const dirX = len > 0 ? dx / len : 0;
-    const dirY = len > 0 ? dy / len : 0;
-
-    // 涂抹屏蔽压感：size/strength 固定使用用户设置值
-    const sizeScale = 1.0;
-    const strengthScale = 1.0;
-    const effectiveSize = brushSize * sizeScale;
-    const effectiveStrength = smudgeStrength * strengthScale;
-
-    // smudgeCanvas 用的 size 量化到 2px 网格（防连续压力值导致 cache key 每帧不同）
-    const canvasSize = Math.max(2, Math.round(effectiveSize / 2) * 2);
+    // 涂抹不响应压感：稳定的粗细与力度让拖动均匀
     const brushCanvas = currentStrokeBrushCanvas
-        || brushManager.createBrushTexture(canvasSize, currentBrush);
-
-    const smearLen = effectiveSize * 0.5 * (effectiveStrength / 100) * 0.3;
-
-    // smudgeMix：后方颜色参与物理混色的比例，低强度保留更多当前位置颜色感
-    // 映射到原始 smudgeStrength 30~60 对应的区间 0.32~0.44
-    const smudgeMix = 0.32 + (effectiveStrength / 100) * 0.12;
-
-    const prevStrength = painter.getMixStrength();
-    painter.setMixStrength(0); // density=0 → 纯 smear 分支
-    const result = painter.drawBrush(
-        x, y, effectiveSize * 2,
-        { r: 0, g: 0, b: 0 },
-        brushCanvas,
-        true,
-        { x: dirX, y: dirY }, smearLen,
-        false,  // disableSmear=false，走 smear 路径
-        1.0, true, effectiveSize, 0, 0, smudgeMix
-    );
-    painter.setMixStrength(prevStrength);
-    return result;
+        || brushManager.createBrushTexture(Math.max(2, Math.round(brushSize / 2) * 2), currentBrush);
+    return painter.smudgeAlongPath(x1, y1, x2, y2, brushSize, smudgeStrength, brushCanvas,
+        currentBrush.type === 'watercolor');
 }
 
 // ============ Instructions 折叠 ============
@@ -2918,11 +2861,11 @@ window.addEventListener("message", (e) => {
     const cw = mixCanvas.width, ch = mixCanvas.height;
     const existingPixels = painter.readPixelRegion(0, 0, cw, ch);
 
+    // 导入的图先画到一张透明的画布大小图层上，再按直通 alpha 叠到原样像素上
     const compositeCanvas = document.createElement('canvas');
     compositeCanvas.width = cw;
     compositeCanvas.height = ch;
     const ctx2d = compositeCanvas.getContext('2d');
-    ctx2d.putImageData(new ImageData(existingPixels, cw, ch), 0, 0);
 
     const srcCanvas = document.createElement('canvas');
     srcCanvas.width = width;
@@ -2943,8 +2886,11 @@ window.addEventListener("message", (e) => {
         ctx2d.drawImage(srcCanvas, Math.round((cw - dw) / 2), Math.round((ch - dh) / 2), dw, dh);
     }
 
-    if (painter?.saveHistory) painter.saveHistory();
-    painter.writeFromPixels(new Uint8ClampedArray(ctx2d.getImageData(0, 0, cw, ch).data), cw, ch);
+    CanvasProject.over(existingPixels, ctx2d.getImageData(0, 0, cw, ch).data);
+    painter.writeFromPixels(existingPixels, cw, ch);
+    pushSnapshot();
+    updateHistoryButtons();
+    saveCanvasToStorage();
     exitRectSelectMode();
 
     console.log(`[import] ${width}x${height} → region ${JSON.stringify(region)}`);

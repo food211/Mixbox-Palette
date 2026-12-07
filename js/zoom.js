@@ -202,42 +202,15 @@ async function _commitResize(newWidth) {
     // resize 前把脏画布落盘（避免老画布尺寸的最新内容丢失）
     if (typeof window.flushCanvasSave === 'function') await window.flushCanvasSave();
 
-    // 1. 读取当前画面和参数
+    // 1. 读取当前画布原样像素和参数
     const oldMixStrength = painter.getMixStrength();
     const oldPixels = painter.readPixelRegion(0, 0, oldW, oldH);
+    const paperUnder = painter.paperUnder;
 
-    // 2. 将旧像素写入离屏 2D canvas，再用 drawImage 缩放到新尺寸
-    //    缩小：等比例缩放内容居中；扩展：内容居中，四周填白
-    const srcCanvas = document.createElement('canvas');
-    srcCanvas.width = oldW; srcCanvas.height = oldH;
-    srcCanvas.getContext('2d').putImageData(
-        new ImageData(oldPixels, oldW, oldH), 0, 0
-    );
-
-    const dstCanvas = document.createElement('canvas');
-    dstCanvas.width = newCanvasW; dstCanvas.height = newCanvasH;
-    const dstCtx = dstCanvas.getContext('2d');
-    // 白色背景
-    dstCtx.fillStyle = '#ffffff';
-    dstCtx.fillRect(0, 0, newCanvasW, newCanvasH);
-
-    if (newCanvasW < oldW) {
-        // 缩小：等比例缩放，居中放置
-        const scale = Math.min(newCanvasW / oldW, newCanvasH / oldH);
-        const dw = Math.round(oldW * scale);
-        const dh = Math.round(oldH * scale);
-        const dx = Math.round((newCanvasW - dw) / 2);
-        const dy = Math.round((newCanvasH - dh) / 2);
-        dstCtx.drawImage(srcCanvas, dx, dy, dw, dh);
-    } else {
-        // 扩展：原始尺寸居中，四周留白
-        const dx = Math.round((newCanvasW - oldW) / 2);
-        const dy = Math.round((newCanvasH - oldH) / 2);
-        dstCtx.drawImage(srcCanvas, dx, dy);
-    }
-
-    // 3. 读取最终像素
-    const newPixels = dstCtx.getImageData(0, 0, newCanvasW, newCanvasH).data;
+    // 2. 缩小：等比例缩放内容居中；扩展：原尺寸居中。空出的地方没有颜料，
+    //    KM 画布（纸面只在显示时铺上）就留空，Mixbox 画布（画布即画面）铺成白纸。
+    const newPixels = CanvasProject.resample(oldPixels, oldW, oldH, newCanvasW, newCanvasH);
+    if (!paperUnder) composeOnPaper(newPixels);
 
     // 4. 释放旧 painter 资源、Resize canvas 并重建
     if (painter && typeof painter.dispose === 'function') painter.dispose();

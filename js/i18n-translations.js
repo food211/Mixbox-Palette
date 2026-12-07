@@ -144,7 +144,9 @@ window.I18N_TRANSLATIONS = {
     "engineTitleKM": "KM Palette",
     "engineTitleMixbox": "Mixbox Palette",
     "pressureLabel": "Pressure",
-    "pressureToggleTitle": "Toggle pen pressure"
+    "pressureToggleTitle": "Toggle pen pressure",
+    "canvasRestoreFailed": "Could not restore the saved painting; the canvas starts blank.",
+    "layerDefaultName": "Layer {n}"
   },
   "zh": {
     "title": "🎨 Mixbox 调色板",
@@ -290,7 +292,9 @@ window.I18N_TRANSLATIONS = {
     "engineTitleKM": "KM 调色板",
     "engineTitleMixbox": "Mixbox 调色板",
     "pressureLabel": "笔压",
-    "pressureToggleTitle": "切换笔压"
+    "pressureToggleTitle": "切换笔压",
+    "canvasRestoreFailed": "无法恢复上次保存的画面，画布从空白开始。",
+    "layerDefaultName": "图层 {n}"
   },
   "ja": {
     "title": "🎨 Mixbox パレット",
@@ -436,6 +440,8 @@ window.I18N_TRANSLATIONS = {
     "engineTitleKM": "KM パレット",
     "engineTitleMixbox": "Mixbox パレット",
     "pressureLabel": "筆圧",
-    "pressureToggleTitle": "筆圧のオン／オフ"
+    "pressureToggleTitle": "筆圧のオン／オフ",
+    "canvasRestoreFailed": "保存した絵を復元できませんでした。キャンバスは白紙から始まります。",
+    "layerDefaultName": "レイヤー {n}"
   }
 };
