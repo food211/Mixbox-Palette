@@ -56,10 +56,18 @@ class MixboxWebGLPainter extends BaseWebGLPainter {
 
         ${mixbox.glsl()}
 
-        // This canvas is opaque, paper included, so how much paint a pixel holds is read
-        // off how far its colour is from white: 0 bare paper, 1 full-bodied paint.
-        float paintBody(vec3 rgb) {
-            return clamp(length(vec3(1.0) - rgb) / 0.9, 0.0, 1.0);
+        // This canvas is opaque, paper included. The smudge works on paint over paper, as
+        // on the KM canvas: a colour splits into the purest pigment that gives it over
+        // white paper (rgb) and how much of the paper that pigment covers (a). Bare paper
+        // is then no paint at all rather than white paint, so paint dragged out over it
+        // thins like a glaze instead of turning milky.
+        vec4 offPaper(vec3 colour) {
+            vec3 dark = 1.0 - colour;
+            float cover = max(max(dark.r, dark.g), dark.b);
+            return cover > 0.0001 ? vec4(1.0 - dark / cover, cover) : vec4(1.0, 1.0, 1.0, 0.0);
+        }
+        vec3 onPaper(vec4 paint) {
+            return 1.0 - (1.0 - paint.rgb) * paint.a;
         }
 
         // 13点环形采样，从实时画布采样（搅动效果）
@@ -141,22 +149,21 @@ class MixboxWebGLPainter extends BaseWebGLPainter {
                 // out of a stroke carries the stroke along and dragging paper in thins it.
                 vec2 pull = u_dragStep;
                 float flow = 1.0;
-                vec3 here = canvasColor.rgb;
-                float hereBody = paintBody(here);
+                vec4 here = offPaper(canvasColor.rgb);
                 if (u_wetFlow) {
-                    pull = wetFlowPull(pull, hereBody, flow);
+                    pull = wetFlowPull(pull, here.a, flow);
                     if (flow <= 0.0) discard;
                 }
                 vec2 sourceUV = (v_canvasCoord - pull) / u_resolution;
                 sourceUV.y = 1.0 - sourceUV.y;
-                vec3 carried = sourceUV == clamp(sourceUV, 0.0, 1.0)
-                    ? texture(u_canvasTexture, sourceUV).rgb : here;
-                float carriedBody = paintBody(carried);
+                vec4 carried = sourceUV == clamp(sourceUV, 0.0, 1.0)
+                    ? offPaper(texture(u_canvasTexture, sourceUV).rgb) : here;
                 // Paint pushed into thinner paint or bare paper spreads thin as it goes,
                 // so a push fades out instead of running on. Wet paint thins by the hop
-                // toward bare paper, settling into a halo that pales outwards.
-                if (carriedBody > hereBody)
-                    carried = mixbox_lerp(u_dragWet ? vec3(1.0) : here, carried, u_dragKeep);
+                // instead, settling into a halo that pales outwards.
+                if (carried.a > here.a) carried.a = u_dragWet
+                    ? max(here.a, carried.a * u_dragKeep)
+                    : here.a + (carried.a - here.a) * u_dragKeep;
                 // A clean brush pushes with its whole face, easing off only near the rim;
                 // the tip texture decides where bristles touch. A wet tip has no dry
                 // bristles to streak with.
@@ -165,14 +172,18 @@ class MixboxWebGLPainter extends BaseWebGLPainter {
                 float k = clamp((u_wetFlow ? flow : touch * face) * u_dragRate, 0.0, 1.0);
                 // Water carries a little paint out of thick paint into wet paper, but the
                 // thinner paint or paper beside thick paint barely washes it out.
-                float thin = u_dragWet && carriedBody < hereBody ? k * 0.12 : k;
+                float thin = u_dragWet && carried.a < here.a ? k * 0.12 : k;
+                float alpha = mix(here.a, carried.a, thin);
+                // Each paint mixes in proportion to how much of it there is.
+                float incoming = k * carried.a;
+                float share = incoming / max(incoming + (1.0 - k) * here.a, 0.0001);
                 // A drag runs a hundred dabs over the same pixels: near-equal colours mix
                 // plainly so rounding in the pigment mix cannot creep, distinct ones mix as paint.
-                vec3 rgb = mix(here, carried, thin);
-                float distinct = smoothstep(0.02, 0.08, distance(here, carried));
-                if (distinct > 0.0 && thin > 0.0001 && thin < 0.9999)
-                    rgb = mix(rgb, mixbox_lerp(here, carried, thin), distinct);
-                outColor = vec4(rgb, 1.0);
+                vec3 pigment = mix(here.rgb, carried.rgb, share);
+                float distinct = smoothstep(0.02, 0.08, distance(here.rgb, carried.rgb));
+                if (distinct > 0.0 && share > 0.0001 && share < 0.9999)
+                    pigment = mix(pigment, mixbox_lerp(here.rgb, carried.rgb, share), distinct);
+                outColor = vec4(onPaper(vec4(pigment, alpha)), 1.0);
                 return;
             }
 
