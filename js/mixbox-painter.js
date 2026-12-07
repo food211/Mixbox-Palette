@@ -57,13 +57,18 @@ class MixboxWebGLPainter extends BaseWebGLPainter {
         ${mixbox.glsl()}
 
         // This canvas is opaque, paper included. The smudge works on paint over paper, as
-        // on the KM canvas: a colour splits into the purest pigment that gives it over
-        // white paper (rgb) and how much of the paper that pigment covers (a). Bare paper
-        // is then no paint at all rather than white paint, so paint dragged out over it
-        // thins like a glaze instead of turning milky.
+        // on the KM canvas: a colour splits into a pigment (rgb) and how much of the white
+        // paper it covers (a). Bare paper is then no paint at all rather than white paint,
+        // so paint dragged out over it thins like a glaze instead of turning milky.
+        // A colour whose deepest channel reaches FULL_PAINT is paint covering the paper
+        // whole, its pigment the colour itself: two such paints mix exactly as Mixbox mixes
+        // them and nothing is lost however many dabs pass. Only paler colours are a glaze,
+        // of a pigment that deep. Splitting every colour into its purest pigment instead
+        // shifts the hue a little on each dab, and a drag runs a hundred.
+        const float FULL_PAINT = 0.5;
         vec4 offPaper(vec3 colour) {
             vec3 dark = 1.0 - colour;
-            float cover = max(max(dark.r, dark.g), dark.b);
+            float cover = min(max(max(dark.r, dark.g), dark.b) / FULL_PAINT, 1.0);
             return cover > 0.0001 ? vec4(1.0 - dark / cover, cover) : vec4(1.0, 1.0, 1.0, 0.0);
         }
         vec3 onPaper(vec4 paint) {
