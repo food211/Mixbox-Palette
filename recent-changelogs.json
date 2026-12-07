@@ -1,6 +1,11 @@
 {
   "versions": [
     {
+      "version": "V1.7.0",
+      "zh": "### 新功能\r\n- **涂抹重做** — 涂抹会把颜料顺着拖动方向推开并混色，推到白纸上渐渐变淡；有纹理的笔刷会留下丝痕\r\n- **水彩笔头涂抹** — 涂抹时选水彩笔，颜色会向四周柔和晕开，抬笔后还会继续渗一会儿，不加新颜色\r\n\r\n### 优化\r\n- **水彩来回叠色** — 用水彩笔在一笔里来回涂，回涂处会像新的一遍那样叠上颜色，深色也能盖住浅色\r\n- **KM 调色板混色更干净** — 颜料叠在白纸上，薄涂和混色不再被纸色冲淡\r\n- **从 PS 导入的画面可以撤销** — 导入的图按透明度叠到画布上，并能撤销\r\n- **绘画更流畅** — 进一步减少绘画和自动保存时的卡顿\r\n\r\n### 修复\r\n- 上次保存的画面无法恢复时会给出提示",
+      "en": "### New Features\r\n- **Redesigned smudge** — Smudging pushes paint along the drag and mixes it; pushed onto bare paper it fades out, and textured brushes leave streaks\r\n- **Watercolor smudge** — Smudge with the watercolor brush and colors bleed softly in every direction, keep spreading for a moment after you lift the pen, and add no new color\r\n\r\n### Improvements\r\n- **Layering watercolor back and forth** — Going back over a watercolor stroke within the same stroke lays a fresh pass, so dark colors can cover light ones\r\n- **Cleaner mixing in KM Palette** — Paint sits on white paper, so thin washes and mixes are no longer washed out by the paper color\r\n- **Undo for images imported from PS** — Imported images are laid over the canvas by their transparency and can be undone\r\n- **Smoother painting** — Fewer stalls while painting and autosaving\r\n\r\n### Bug Fixes\r\n- A message now appears when the last saved painting cannot be restored"
+    },
+    {
       "version": "V1.6.1",
       "zh": "### 新功能\r\n- **锁定画布大小** — 点击撤销按钮左侧的锁即可禁用两侧缩放手柄，避免误改画布大小；再次点击解锁，刷新后保留锁定状态\r\n\r\n### 优化\r\n- **绘画更流畅** — 减少连续绘画、涂抹和移动光标时的停顿\r\n- **启动加载优化** — 画布准备好后即可开始绘画，加载时间较长或失败时可直接重试",
       "en": "### New Features\r\n- **Lock canvas size** — Click the lock next to Undo to disable both resize handles and prevent accidental resizing; click again to unlock. The lock setting is remembered after reloading\r\n\r\n### Improvements\r\n- **Smoother painting** — Reduced pauses while painting, smudging, and moving the cursor\r\n- **Improved startup** — Start painting as soon as the canvas is ready, with a retry button if loading takes too long or fails"
@@ -9,12 +14,7 @@
       "version": "V1.6.0",
       "zh": "### 新功能\r\n- **隐藏色板** — 色板可以隐藏了\r\n- **画笔按钮与笔刷选择分开** — 工具栏新增画笔按钮，和涂抹成对切换；选笔刷的入口独立成\"笔刷\"一栏，画笔和涂抹模式下都能换笔刷\r\n\r\n### 优化\r\n- **界面重新设计** — 面板整体重新设计，更紧凑",
       "en": "### New Features\r\n- **Hide palette** — The palette can now be hidden\r\n- **Brush button and brush selection are now separate** — The toolbar has a new Brush button that pairs with Smudge, while choosing a brush has its own \"Brush\" slot that works in both Brush and Smudge modes\r\n\r\n### Improvements\r\n- **Redesigned UI** — The whole panel has been redesigned to be more compact"
-    },
-    {
-      "version": "V1.5.6e",
-      "zh": "### 优化\r\n- **水彩笔默认湿度调整为 100** — 新用户和重置后的水彩笔默认使用最高湿度，直接获得更充分的晕染与流动效果",
-      "en": "### Improvements\r\n- **Default watercolor wetness increased to 100** — New and reset watercolor brushes now start at maximum wetness for fuller diffusion and flow"
     }
   ],
-  "generatedAt": "2026-10-15T15:47:15.930Z"
+  "generatedAt": "2026-12-07T03:48:51.860Z"
 }
